@@ -81,11 +81,10 @@ that does not exist):
 * **Strict JSON underneath** (`std.json` refuses what RFC 8259 refuses), so
   "valid" never means "valid after a lenient parse".
 
-**Not in v1, and why:** `pattern` (there is no regex in `std`, and building one
-to serve a schema is the wrong order); `oneOf`/`allOf`/`$ref` and recursion (a
-schema that refers to itself needs ids and a cycle check -- real work with no
-asker yet); `format` (`email`, `date-time`: each is a small grammar, added when
-an endpoint needs one); `uniqueItems`; defaults.
+**Not in v1, and why:** `oneOf`/`allOf`; `format` (`email`, `date-time`: each
+is a small grammar, added when an endpoint needs one); `uniqueItems`; defaults.
+(`pattern` came later, with an engine of its own: §15; `$ref`/`$defs` and
+recursion later still, with a cycle check: §16.)
 
 ## 4. Errors
 
@@ -104,11 +103,16 @@ echoed into an error without going through `json.put_string`'s escaping.
 
 ## 5. OpenAPI and JSON Schema
 
-`to_json_schema(heap, schema, root) -> Buffer` writes the JSON Schema (2020-12,
+`json_schema(heap, &s, root) -> Buffer` writes the JSON Schema (2020-12,
 the dialect OpenAPI 3.1 uses) for a node. Field order is declaration order and
 nothing is hashed or sorted by address, so the output is deterministic:
 the same schema yields the same bytes on every run, which is what lets it be
 hashed, diffed and checked in.
+
+A node given a name (`add_def`) is written once, under `$defs`, and referred to
+with `$ref` where it is used; `json_schema_under` writes the references for a
+document that holds the names itself, as OpenAPI's `components/schemas` does
+(§16).
 
 The web layer assembles the whole OpenAPI document from its route table and
 these fragments; this crate is responsible only for the schema half.
@@ -129,13 +133,14 @@ The standard this repository inherits from `cancho`:
   reach a trap it did not declare.
 * **The generated schema validates what the validator accepts**: bodies the
   validator accepts must be accepted by a stock JSON Schema validator given
-  `to_json_schema`'s output, and the reverse. That is the check that the two
+  `json_schema`'s output, and the reverse. That is the check that the two
   halves of "one declaration" are really one.
 
 ## 7. Packaging
 
-A `cancho` package (`docs/package-system.md` in that repo): `src/schema.cho`
-published into a `.cancho-vcs` store with `vcs publish --std`, consumed by
+A `cancho` package (`docs/package-system.md` in that repo): the module's files
+(`src/*.cho`, joined into one by `scripts/publish.sh`, §15.5) published into a
+`.cancho-vcs` store with `vcs publish --std`, consumed by
 `vcs lock` + `vcs fetch` + `build --std`. It needs the compiler's bundled `std`
 and **nothing pins which `std`**: a store records no hash of the library it was
 published against (`package-system.md` §4.8). This repository will record the
@@ -149,7 +154,7 @@ published against (`package-system.md` §4.8). This repository will record the
    declarative `[int]` description) is better is a question for the first
    slice, decided by writing both for the `/add` and `/users` examples.
 2. **Code points or bytes** for string length. *Answered for v1 in §9: bytes.*
-3. **Recursion.** Deferred, but the node layout should not make it impossible.
+3. **Recursion.** *Answered in §16:* through a name, validated to the depth the body has.
 
 ## 9. What building slice 1 found
 
@@ -218,11 +223,9 @@ be removed, the keyword is gone, and the generated schema is plain JSON Schema.
 **A nullable choice lists `null` in its `enum`** (§9's note to this slice, done):
 `{"type":["string","null"],"enum":["red","green",null]}`.
 
-**Not done.** `$ref`/`$defs`: a schema node used twice is written twice. That is
-correct but not compact, and it is the first thing a large API will want;
-recursion (§8.3) needs it and is still deferred. The OpenAPI document itself --
-paths, parameters, responses -- is assembled by `cancho-web` from its route
-table and these fragments.
+**Not done here.** The OpenAPI document itself -- paths, parameters, responses
+-- is assembled by `cancho-web` from its route table and these fragments. (A
+node used twice is written once when it is named: §16.)
 
 ## 11. What running a real service against it found
 
@@ -364,3 +367,254 @@ leads) each fail a test. **Not extended:** `tests/differential.py`. It compares 
 `jsonschema` on JSON documents; text has no reference implementation there, and the rule that
 matters (an integer is digits) would be tested against the same rule written again in Python.
 The existing differential run (seeds 1-2, 250 cases each) and both examples' output are unchanged.
+
+## 15. `pattern` on a string node
+
+A string node can carry a `pattern`: JSON Schema 2020-12's keyword (and so OpenAPI 3.1's), an ECMA-262
+regular expression that the string must match *somewhere* -- it is not anchored unless it says `^` or `$`.
+
+```
+let (s1, code) = schema.new_string(heap, s, 1, 16);
+s = schema.add_pattern(heap, s1, code, "^[a-z][a-z0-9-]*$");
+```
+
+**No engine to reuse.** *Read:* the compiler's `std` has no regular expressions at the revision CI builds
+with (`ls std` at `f4ead824`: no module, and `grep -ril regex std` finds nothing), nor at `cb0d734b`
+(`cancho-web`'s) or the compiler's current `main`. So `src/pattern.cho` has the smallest engine the keyword
+needs, for a stated subset, and refuses the rest when the node is declared.
+
+### 15.1 The subset
+
+| Taken | |
+|---|---|
+| literals | any code point but `^ $ \ . * + ? ( ) [ ] { } \|`, and `\` before one of those or `/` |
+| `.` | any code point but the line terminators U+000A, U+000D, U+2028, U+2029 |
+| classes | `[...]`, `[^...]`, ranges `a-z`, a `-` first or last (or `\-`) is itself |
+| escapes | `\d \D \w \W \s \S` (ECMA-262's: `\d` and `\w` ASCII, `\s` its WhiteSpace and LineTerminator), `\n \t \r \f \v \0`, `\xHH`, `\uXXXX` (a surrogate pair of them is one code point); in a class also `\b` (U+0008) |
+| anchors | `^` the start of the text, `$` its end (no multiline mode: `$` is not before a final newline), anywhere in the pattern |
+| quantifiers | `* + ? {n} {n,} {n,m}`, greedy or lazy (`*?`: whether a text matches does not depend on it), `n` and `m` at most 1,000 |
+| groups | `( )`, `(?: )`, alternation `\|`, nested at most 32 deep |
+
+| Refused (`pattern_take` answers the code, `rule` its tag) | |
+|---|---|
+| `schema.pattern.backreference` | `\1`..`\9`, `\k<name>` |
+| `schema.pattern.lookaround` | `(?=`, `(?!`, `(?<=`, `(?<!` |
+| `schema.pattern.unsupported` | in ECMA-262 but not here: `\b`, `\B`, `\p{..}`, `\P{..}`, `\cX`, `\u{..}`, named groups and every other `(?`, an octal `\01`, a lone surrogate `\ud800`, `[]` and `[^]` (ECMA-262 reads them as nothing and everything; Python's `re` reads a `]` there as a literal, so a pattern two engines read differently is not taken) |
+| `schema.pattern.syntax` | not a regular expression of the subset: an unbalanced `(` or `)`, a `]` or `}` that closes nothing, a quantifier with nothing to repeat (`*a`, `a**`, `^*`), a `{` that is not a whole quantifier (`a{2`, `a{,3}`; ECMA-262's Annex B reads some of these as literals, its `u` mode does not), `{3,2}`, a range `z-a` or one with a class at an end (`[\d-z]`), an unknown escape (`\q`, `\-` outside a class), a short `\x`/`\u`, bytes that are not UTF-8 |
+| `schema.pattern.size` | more than 1,024 bytes, a count past 1,000, groups deeper than 32, or an automaton past the limits of §15.2 |
+| `schema.pattern.kind`, `schema.pattern.twice`, `schema.node` | the node is not a string, already has a pattern, or is not a node |
+
+*Choice:* the subset is what JSON Schema documents and OpenAPI generators write -- identifiers, codes,
+dates, `^[^\u0000]*$` -- and every refusal names its reason, so widening it later is a change with an
+asker. *Choice:* **code points, not UTF-16 units.** ECMA-262 without the `u` flag would read `😀` as two
+characters; with it, as one, which is how Python's `re` (and so `jsonschema`) and §12's lengths read it.
+
+### 15.2 Matching is bounded
+
+A pattern is compiled when it is declared, in three steps, and only the last is kept:
+
+1. **Parsed** into a tree, in slices sized from the pattern's length (no step of the parser reads a byte
+   twice, and it recurses once per group, at most 32 deep).
+2. **A Thompson NFA**, built from the end of each sequence; `{n,m}` is `n` copies and `m - n` optional ones.
+3. **A DFA by subset construction**, over *intervals* of code points: the code points are cut at both ends
+   of every range the pattern names (at most 256 intervals), so one column of the table serves every code
+   point of an interval. The search is unanchored by adding the start's closure at every step; a state
+   that holds the match accepts at once, one whose closure over `$` holds it accepts at the end, and `^`
+   holds only in the first state.
+
+**The bound.** Matching a text of `n` code points is `n` steps, each a binary search of the interval cuts
+(at most 8 probes for 256) and one table read: **time O(n log K), memory O(1), no allocation, no
+backtracking.** The validator stays heapless (§12). `^(a+)+$` and `(x+x+)+y` against 20,000 `a`s, the
+classic exponential cases for a backtracking engine, are a unit test.
+
+**Declaring is bounded too, by refusal.** At most 512 NFA states, 256 intervals, 256 DFA states (so at most
+65,536 successors stored) and 100,000 compiler steps (`(?:){1000}` makes no state, so states alone do not
+bound the work). Past any of them the pattern is `schema.pattern.size`: `x{600}` (states),
+`(a|b)*a(a|b){7}` (DFA states: the subset construction is exponential there, and the limit is where it
+stops), `(((?:){1000}){1000}){1000}` (steps). *Measured* with a program outside the repository that declares
+the patterns below with `pattern_take` and is timed whole (`time`, three runs): 14 patterns -- 12 realistic
+(an e-mail address with the RFC 5322 local part, a UUID, `^\d{4}-\d{2}-\d{2}$`, `^[a-z]{1,250}$`,
+`(a|b)*a(a|b){6}`, ...) and two refused by size -- in 6 ms together; four built to approach the limits (a
+class of 45 code points repeated 100 times then `(a|b)*a(a|b){5}`, an alternation of 46 branches, 120
+pairs of classes, and one refused by size) in 58 to 79 ms together.
+
+### 15.3 Errors, documents, declaring
+
+* **Error `pattern`**, "does not match the pattern" (code 13, `err_pattern()`), at the string's pointer,
+  after the others a string can have: length, choice, U+0000, pattern. A body gets all of them; `check_text`
+  the first, as §14 has it.
+* **The body's escapes are read as what they spell** (`\u00e9` is `é`, a surrogate pair is one code
+  point, `\"` `\\` `\/` are themselves), off the source text as §12 counts it.
+* **The document says the pattern as it was given.** A schema object has one `pattern`: with `forbid_nul`
+  as well, the declared one is `pattern` and the U+0000 rule goes in `"allOf":[{"pattern":"^[^\\u0000]*$"}]`;
+  a node with only `forbid_nul` is written as before.
+* **Refused when declared.** `add_pattern(heap, s, node, pattern)` traps on a pattern it does not take, as
+  `cancho-web` does on a refused declaration (`always_headers`, `error_form`): the program's mistake, found
+  at start-up. A program whose patterns come from its configuration asks `pattern_take(heap, &s, node,
+  pattern)` first: 0, or the code, which `rule(code)` names.
+
+### 15.4 Checked
+
+* **Unit tests** (`cancho test tests/schema_test.cho src/*.cho --std`, 43 in all, 7 of them §15's): unanchored search and anchors anywhere; classes, quantifiers, groups and empty loops; the
+  ECMA-262 meanings where engines differ (`\d` on `٣`, `\w` on `é`, `\s` on U+00A0 and U+3000 but not
+  U+200B, `.` on `\r` and U+2028, `$` before a final `\n`) and code points (`^.$` on `😀`); a body's
+  escapes; 58 refusals, each by its tag, and 7 patterns at the edges of the limits taken; linear time; the order
+  of errors; the document, with and without `forbid_nul`.
+* **The differential test** gives half of the plain string nodes a random pattern of the subset (literals,
+  `.`, classes, the six class escapes, groups, alternation, every quantifier, anchors at the ends and,
+  rarely, in the middle) and makes most of their texts from the pattern; the reference is `jsonschema`
+  with its `pattern` keyword run by Python's `re` with `re.ASCII`, which is where Python and ECMA-262
+  differ on `\d` and `\w` (the docstring lists it, with why `\s`, `.` and `$` need no bend: the alphabets
+  hold none of the characters where they differ). A pattern the library refuses is dropped before the run
+  (`pattern_take`). 24 seeds of 250 cases agree, with 952 patterns among them (2,010 of the 6,000 documents invalid), none refused
+  (`for s in $(seq 1 24); do python3 tests/differential.py --cases 250 --seed $s; done`).
+* **Outside the repository**, the same generator against Python's `re` directly, 3,200 patterns times 8
+  texts each, `check_text` against `re.search`: no disagreement.
+* **Mutants, 31, each caught** (by the unit tests; a script outside the repository applies each to a copy
+  and counts it caught when `cancho test` exits non-zero, else when the differential test does on seed 1 or
+  2): the pattern not consulted for a body, or for a text; the code's name; the pattern not written; no
+  `allOf` beside `forbid_nul`; the search anchored (the start not added at each step); no acceptance at the
+  end; `^` true after the first step; the interval search one off; `.` taking U+000D; `\s` without
+  U+00A0; `\w` without `_`; a negated class keeping its first low end; one optional copy too many; one
+  required copy too few; `\1` not a back-reference; lookaround called unsupported; a count past the cap
+  taken; one group level fewer; 1,025 bytes taken; a body's `\n` read as `n`; a body's surrogate pair one
+  off; a second pattern taken; a lazy `?` not read; `[]` taken; `\x` reading one digit; a pattern's
+  surrogate pair not combined; the DFA cap raised; `$` not followed in the closure; a range's high end not
+  cut; the compiler's steps not counted. Two first survived and were answered by tests (`\s` on U+00A0:
+  the test meant to use it held a plain space; the count cap: `(?:){1001}` is refused by it alone). A third
+  survivor was dead code -- a second check for a quantifier on a quantifier, which `parse_atom` already
+  refuses -- and was removed.
+
+### 15.5 Files
+
+`src/schema.cho` would pass 2,000 lines with the engine and the names in it, so the module is three files:
+`src/schema.cho` (the builder, the validator, pointers, `problem+json`), `src/pattern.cho` (the engine) and
+`src/document.cho` (names, the cycle check, and the JSON Schema writer, moved there from `src/schema.cho` by
+§16). The last two start with `module schema;` and have no imports of their own. *Measured:* the compiler
+takes a module written across files (`cancho test` with all three given). A store is published from one
+file, so `scripts/publish.sh` joins them (`src/schema.cho`, then the others without their `module` line)
+and publishes that, as `cancho-web`'s `scripts/publish.sh` does for its three; `scripts/publish.sh --check`
+is CI's step. **What consumers change:** a command that names `src/schema.cho` names all three files
+(`src/*.cho`); one that builds from the store (`vcs lock`, `vcs fetch`) changes nothing but its lock, which
+every change to the source changes anyway (README, "Using it in another project"). `cancho-web` names no
+file of this repository: it locks and fetches the store (`scripts/build.sh`, `scripts/publish.sh`,
+`deps/schema.lock`).
+
+## 16. Names: `$ref`, `$defs`, and a node that contains itself
+
+A node can be given a name. Where another node holds a named node, the JSON Schema refers to it instead of
+writing it again, and the document lists it once:
+
+```
+let (s2, item) = schema.new_object(heap, s1, true);
+s = schema.add_def(heap, s2, item, "item");
+// ... `item` used as a field of `note` and as the item of an array ...
+schema.json_schema(heap, &s, note)
+// {"type":"object","properties":{"a":{"$ref":"#/$defs/item"},"b":{"type":"array","items":{"$ref":"#/$defs/item"}}},
+//  ...,"$defs":{"item":{"type":"object",...}}}
+```
+
+### 16.1 The API
+
+| | |
+|---|---|
+| `add_def(heap, s, node, name) -> Schema` | name `node`; traps on a refusal (below), as `add_pattern` does |
+| `def_take(&s, node, name) -> int` | 0 if `add_def` would take it, else the code `rule` names |
+| `def_count(&s)`, `def_node(&s, i)`, `def_name(&s, i)` | the names, in the order they were added |
+| `cycle_take(heap, &s, root) -> int` | 0 if `root`'s document can be written, else `schema.node` or `schema.def.cycle` |
+| `json_schema(heap, &s, root)` | as before; a named node below `root` is `{"$ref":"#/$defs/<name>"}`, and `$defs` lists the named nodes `root` reaches |
+| `json_schema_under(heap, &s, root, prefix)` | a named node below `root` is `{"$ref":"<prefix><name>"}`, and no `$defs`: for a document that holds the names itself |
+
+* **Refusals**, each with its tag: `schema.node` (not a node), `schema.def.name` (empty, or a character
+  outside `A-Z a-z 0-9 . _ -`), `schema.def.duplicate` (another node has the name), `schema.def.twice` (the
+  node has a name already). *Choice:* the name rule is OpenAPI 3.1's for the keys of `components`
+  (`^[a-zA-Z0-9\.\-_]+$`), so one name serves `$defs` and `components/schemas`, and neither a JSON Pointer
+  (`~`, `/`) nor a URI fragment (`#`, `%`, space) has to escape it.
+* **The root is written out**, named or not, so `json_schema` of a named node is a document in its own
+  right. **`$defs` lists** the named nodes reachable from the root by one edge or more (an array's item, an
+  object's fields' nodes), in the order they were named -- the root itself only if it contains itself. A
+  name nothing reaches is left out, and a schema with no names writes the bytes it wrote before this slice
+  (the examples' recorded output is unchanged).
+* **Validation does not change.** It follows the body, as it always did; a reference is a fact of the
+  document, not of the checking. So an error inside a named node has the pointer of the value, wherever the
+  node is used (`/b/1/n`), and a slot of a field in a node used twice -- or a node inside itself -- holds the
+  last value validated, the innermost, as a node used twice already did.
+
+### 16.2 Recursion: taken through a name, refused without one
+
+*Choice:* a node that contains itself is **taken** when a name lies on the way round, and **refused**
+(`schema.def.cycle`) when none does. The builder could always make a cycle -- `add_field(heap, s, obj, "next",
+obj, false)` -- and before this slice `json_schema` of one wrote deeper until `std.json`'s writer, which
+traps on nesting past 60, stopped it (*measured:* a program that writes the document of that node exits 3,
+a trap, at `ab15474`, and exits 3 now, at `cycle_take`'s refusal). The trap stays; what the slice adds is a
+rule with a tag, and a function that asks before. Why recursion is taken rather than refused outright:
+
+* **Validation is bounded already.** It walks the document, one level of the body per step into the schema,
+  and the document's depth is bounded by `std.json`, which refuses nesting past 128 (*read:* `max_depth()`
+  in `std/json.cho` at `f4ead824`). *Measured* (`test_a_tree_of_trees_validates_to_the_depth_of_the_body`):
+  64 levels of `{"name":..,"children":[..]}`, 127 deep, are parsed and validated to the bottom, and the
+  error at the innermost name has its pointer, 127 segments long. No depth limit of the schema's own is
+  needed, so there is none.
+* **A document is finite through a name**: the writer stops at a named node and writes a `$ref`, so what it
+  writes is bounded by the longest unnamed path, which a cycle check makes finite. Without a name, there is
+  nothing to stop at; so `cycle_take` refuses, and `json_schema` and `json_schema_under` trap on what it
+  refuses (the program's mistake, found when the document is first written, before it is served).
+* **Trees are what an API returns**: a comment and its replies, a folder and its folders. Refusing them
+  would leave the declaration unable to say what the endpoint does.
+
+`cycle_take` is a depth-first search from `root`: the nodes reachable from it are marked, and from each
+unnamed one a search through unnamed nodes looks for one already on its path. Its cost is that of the
+schema, not of a request: O((nodes + edges) x names).
+
+### 16.3 OpenAPI, and what `cancho-web` would change
+
+*Read* (`cancho-web` at `9e6c864`, `src/openapi.cho`): it writes each component under `components/schemas`
+with `schema.json_schema`, and writes a component used as a request or response body as
+`{"$ref":"#/components/schemas/<Name>"}` (`web.component(api, name, node)`, `comp_of`); a component used
+*inside* another schema is written out there. A `$ref` is resolved against the document it is in, and in
+OpenAPI 3.1 that is the OpenAPI document, not the schema object: a `#/$defs/item` written inside
+`components/schemas/Note` would point at the OpenAPI root's `$defs`, which is not there. So for OpenAPI the
+names belong in `components/schemas` and the references say `#/components/schemas/<name>`:
+`json_schema_under(heap, &s, node, "#/components/schemas/")`.
+
+**`cancho-web` needs no change for what it does now**: an application that names nothing gets the bytes it got
+before (its unit suites and end-to-end tests pass against this store, §16.4). **To use names it would
+change** (described here, not made): write each fragment with `json_schema_under(..., "#/components/schemas/")`
+instead of `json_schema`; list every name (`def_count`, `def_node`, `def_name`) under `components/schemas`,
+written the same way; and settle what a `web.component` is beside a name -- either `web.component` calls
+`add_def` (one list, and a component nested in another becomes a `$ref` too), or a clash between a component
+and a name is refused at declaration with a tag of its own. Then re-lock `deps/schema.lock` and move
+`SCHEMA_REV` in `ci.yml`, as every change here needs.
+
+### 16.4 Checked
+
+* **Unit tests** (`cancho test tests/schema_test.cho src/*.cho --std`, 43 in all, 7 of them §16's): a named
+  node written once and referred to, an unreached name left out, a named root written out; pointers inside
+  a named node; a tree of trees validated 127 deep, and its document; the slot of a recursive field; a cycle
+  with no name refused from the node, its array and an object above it, taken once the array is named;
+  `def_take`'s refusals by tag; `json_schema_under`.
+* **The differential test** names three in ten objects and one in ten of other nodes, uses a named node
+  again where a field or an array's item would be (one time in ten), and lets a field below a named object
+  refer back to it (one time in five, as an optional field or as an array that may be empty, so a document
+  can stop); the program declares each node once, an object before its fields. The JSON Schema it writes
+  must equal the generator's (`$ref` and `$defs` included), and `jsonschema` must give it the verdict the
+  library gave -- the reference resolves `$ref` itself. 24 seeds of 250 cases agree, with 1,326 names among
+  them, 170 schemas that contain themselves, and 929 references followed while making the documents
+  (2,034 of the 6,000 invalid) (`for s in $(seq 1 24); do python3 tests/differential.py --cases 250 --seed $s; done`).
+* **`cancho-web` against this store** (a copy of it at `9e6c864`, its compiler `cb0d734b`, `deps/schema.lock`
+  locked again with the same names against this `.cancho-vcs`): its four unit suites (`cancho test
+  tests/<suite>_test.cho src/*.cho build/deps/*.cho --std`: 4, 4, 7 and 41 tests) and `cancho fmt --check`
+  pass, and so do `tests/e2e.py` (35, 8 skipped: they need PostgreSQL), `tests/guarded_e2e.py` (10),
+  `tests/mounted_e2e.py` (10; Schemathesis 534 requests) and `tests/formed_e2e.py` (15; 676 and 638). The
+  PostgreSQL variants were not run.
+* **Mutants, 26, each caught by the unit tests** (the same script as §15.4; §15.4's 31, run again after the
+  writer moved to `src/document.cho`, are still caught): an empty name taken; `-` refused; `/` taken; `~`
+  taken; the name check skipped; a duplicate name taken; a second name for the first named node taken; the
+  node one past the end taken; `twice` given `duplicate`'s code; the cycle tag misspelled; `def_count` with
+  the wrong width; `def_node` reading the offset; a name's text one byte short; a name's text read from the
+  start of the pool; a named child written out instead of referred to; the prefix ignored; every name listed
+  under `$defs`; the root counted as reached; `$defs` left out when there is one name; no `$defs` key when a
+  name is reached; an array's item not reached; a field's node not reached; the first name not breaking a
+  cycle; a node on the path not seen as a cycle; a cycle through an array missed; `cycle_take`'s root range
+  one off. *Not a mutant:* the check `json_schema` makes before writing -- without it, a cycle with no name
+  still traps, in the writer at nesting 60 (§16.2), so no test can tell the two apart.

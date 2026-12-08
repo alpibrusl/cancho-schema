@@ -5,7 +5,7 @@ import schema;
 
 // The smallest useful program: one schema, two bodies, a verdict for each.
 //
-//     cancho run --std examples/quickstart.cho src/schema.cho
+//     cancho run --std examples/quickstart.cho src/*.cho
 
 // Validate `body` against `root`; print "ok" or the problem document.
 fn check[&h, &i, &s, &b](heap: &!h Heap, io: &!i Io, sc: &s schema.Schema, root: int, body: &b [byte]) -> [heap, io_write] int {

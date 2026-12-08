@@ -38,19 +38,20 @@ jobs:
         run: cargo build --release -p cancho
 
       # The store under .cancho-vcs is what cancho-web and other consumers build from, not
-      # src/schema.cho; a source change that does not republish it reaches no one.
-      - name: The committed store is what src/schema.cho publishes
+      # src/*.cho; a source change that does not republish it reaches no one. The module is three
+      # files and a store is published from one, so the script joins them.
+      - name: The committed store is what src/*.cho publishes
         working-directory: schema
-        run: |
-          ../cancho/target/release/cancho vcs publish --std --store /tmp/store src/schema.cho >/dev/null
-          diff -r /tmp/store .cancho-vcs
+        env:
+          CANCHO: ${{ github.workspace }}/cancho/target/release/cancho
+        run: scripts/publish.sh --check
 
       - name: Reference validator
         run: pip install jsonschema
 
       - name: Unit tests
         working-directory: schema
-        run: ../cancho/target/release/cancho test tests/schema_test.cho src/schema.cho --std
+        run: ../cancho/target/release/cancho test tests/schema_test.cho src/*.cho --std
 
       - name: Differential tests against jsonschema
         working-directory: schema
@@ -67,5 +68,5 @@ jobs:
         working-directory: schema
         run: |
           for e in quickstart validate; do
-            ../cancho/target/release/cancho run --std examples/$e.cho src/schema.cho | diff - examples/$e.out
+            ../cancho/target/release/cancho run --std examples/$e.cho src/*.cho | diff - examples/$e.out
           done

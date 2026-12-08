@@ -109,20 +109,26 @@ pub res struct Schema {
     nodes: vec.Vec[int],
     fields: vec.Vec[int],
     members: vec.Vec[int],
-    // Every field name and enum member, back to back.
+    // Every field name, enum member and pattern, back to back.
     text: buffer.Buffer,
+    // The compiled patterns (`src/pattern.cho`): a string node with one holds its place here, plus 1.
+    pats: vec.Vec[int],
+    // The names (`src/document.cho`): three ints each.
+    defs: vec.Vec[int],
 }
 
 pub fn empty[&h](heap: &!h Heap) -> [heap] Schema {
-    return Schema { nodes: vec.empty(heap, 64, 0), fields: vec.empty(heap, 32, 0), members: vec.empty(heap, 8, 0), text: buffer.empty(heap, 256) };
+    return Schema { nodes: vec.empty(heap, 64, 0), fields: vec.empty(heap, 32, 0), members: vec.empty(heap, 8, 0), text: buffer.empty(heap, 256), pats: vec.empty(heap, 8, 0), defs: vec.empty(heap, 8, 0) };
 }
 
 pub fn drop[&h](heap: &!h Heap, s: Schema) -> [heap] int {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats, defs } = s;
     let n = vec.drop(heap, nodes) / node_width();
     vec.drop(heap, fields);
     vec.drop(heap, members);
     buffer.drop(heap, text);
+    vec.drop(heap, pats);
+    vec.drop(heap, defs);
     return n;
 }
 
@@ -142,7 +148,7 @@ pub fn slot_count[&s](s: &s Schema) -> [] int {
 // ---------------------------------------------------------------------
 
 fn push_node[&h](heap: &!h Heap, s: Schema, kind: int, a: int, b: int, c: int, d: int, e: int) -> [heap] (Schema, int) {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats, defs } = s;
     var v = nodes;
     var id = 0;
     borrow v as &vr in {
@@ -156,7 +162,7 @@ fn push_node[&h](heap: &!h Heap, s: Schema, kind: int, a: int, b: int, c: int, d
     v = vec.push(heap, v, d);
     v = vec.push(heap, v, e);
     v = vec.push(heap, v, 0);
-    return (Schema { nodes: v, fields: fields, members: members, text: text }, id);
+    return (Schema { nodes: v, fields: fields, members: members, text: text, pats: pats, defs: defs }, id);
 }
 
 // Any value at all, `null` included.
@@ -193,12 +199,12 @@ pub fn new_string[&h](heap: &!h Heap, s: Schema, min: int, max: int) -> [heap] (
 // says so, instead of a request the document accepts failing later: the JSON Schema generated for
 // the node carries `"pattern":"^[^\u0000]*$"`. Nothing else changes about the node.
 pub fn forbid_nul(s: Schema, node: int) -> [] Schema {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats, defs } = s;
     var v = nodes;
     borrow mut v as &!w in {
         vec.set(w, node * node_width() + 6, 1);
     }
-    return Schema { nodes: v, fields: fields, members: members, text: text };
+    return Schema { nodes: v, fields: fields, members: members, text: text, pats: pats, defs: defs };
 }
 
 // An array of `min..=max` elements, each matching `item`.
@@ -217,18 +223,18 @@ pub fn new_object[&h](heap: &!h Heap, s: Schema, strict: bool) -> [heap] (Schema
 
 // The node may also be `null`.
 pub fn make_nullable(s: Schema, node: int) -> [] Schema {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats, defs } = s;
     var v = nodes;
     borrow mut v as &!w in {
         vec.set(w, node * node_width() + 1, 1);
     }
-    return Schema { nodes: v, fields: fields, members: members, text: text };
+    return Schema { nodes: v, fields: fields, members: members, text: text, pats: pats, defs: defs };
 }
 
 // Add `value` to the values the string node `node` may take. A string with no
 // member may be anything; with some, only those.
 pub fn add_choice[&h, &v](heap: &!h Heap, s: Schema, node: int, value: &v [byte]) -> [heap] Schema {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats, defs } = s;
     var t = text;
     var at = 0;
     borrow t as &tr in {
@@ -263,14 +269,14 @@ pub fn add_choice[&h, &v](heap: &!h Heap, s: Schema, node: int, value: &v [byte]
         }
         vec.set(w, base + 5, id);
     }
-    return Schema { nodes: n2, fields: fields, members: m2, text: t };
+    return Schema { nodes: n2, fields: fields, members: m2, text: t, pats: pats, defs: defs };
 }
 
 // Give the object node `object` a field `name` whose value matches `node`.
 // Answers the schema -- and, through `last_slot`, the field's slot is
 // `slot_count - 1` straight after.
 pub fn add_field[&h, &v](heap: &!h Heap, s: Schema, object: int, name: &v [byte], node: int, required: bool) -> [heap] Schema {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats, defs } = s;
     var t = text;
     var at = 0;
     borrow t as &tr in {
@@ -306,7 +312,7 @@ pub fn add_field[&h, &v](heap: &!h Heap, s: Schema, object: int, name: &v [byte]
         vec.set(w, base + 3, id);
         vec.set(w, base + 5, vec.get(w, base + 5) + 1);
     }
-    return Schema { nodes: n, fields: f2, members: members, text: t };
+    return Schema { nodes: n, fields: f2, members: members, text: t, pats: pats, defs: defs };
 }
 
 // The slot of the field most recently added: `slot_count - 1`.
@@ -374,6 +380,10 @@ pub fn err_nul() -> [] int {
     return 12;
 }
 
+pub fn err_pattern() -> [] int {
+    return 13;
+}
+
 // The size of an `errs` slice that can hold `n` errors.
 pub fn errors_len(n: int) -> [] int {
     return 1 + n * error_width();
@@ -435,6 +445,9 @@ pub fn code_name(code: int) -> [] &static [byte] {
     if code == 12 {
         return "nul";
     }
+    if code == 13 {
+        return "pattern";
+    }
     return "unknown";
 }
 
@@ -475,6 +488,9 @@ pub fn code_message(code: int) -> [] &static [byte] {
     }
     if code == 12 {
         return "must not contain U+0000";
+    }
+    if code == 13 {
+        return "does not match the pattern";
     }
     return "is invalid";
 }
@@ -868,6 +884,9 @@ pub fn check_text[&s, &t](s: &s Schema, node: int, text: &t [byte]) -> [] int {
         if node_at(s, node, 6) == 1 && text_has_nul(text) {
             return err_nul();
         }
+        if node_at(s, node, 7) > 0 && !pattern_matches(s, node_at(s, node, 7) - 1, text, false) {
+            return err_pattern();
+        }
         return 0;
     }
     return err_type();
@@ -946,6 +965,9 @@ fn check[&s, &b, &t, &u, &e](s: &s Schema, node: int, body: &b [byte], tape: &t 
             }
             if node_at(s, node, 6) == 1 && has_nul(json.string_view(body, tape, at)) {
                 fail(errs, err_nul(), node, at, 0 - 1);
+            }
+            if node_at(s, node, 7) > 0 && !pattern_matches(s, node_at(s, node, 7) - 1, json.string_view(body, tape, at), true) {
+                fail(errs, err_pattern(), node, at, 0 - 1);
             }
         }
         return 0;
@@ -1154,129 +1176,4 @@ pub fn problem[&h, &s, &b, &t, &e, &m](heap: &!h Heap, s: &s Schema, body: &b [b
     w = json.end_array(heap, w);
     w = json.end_object(heap, w);
     return json.finish(w);
-}
-
-// ---------------------------------------------------------------------
-// JSON Schema (2020-12, which is what OpenAPI 3.1 uses)
-// ---------------------------------------------------------------------
-
-// The type keyword for a node: `"string"`, or `["string","null"]` if it may be
-// `null`. (A nullable *choice* is `enum` with `null` among its members, below:
-// `enum` applies to every type in JSON Schema, so that is the only way to say it.)
-fn write_type[&h](heap: &!h Heap, w: json.Writer, name: &static [byte], nullable: bool) -> [heap] json.Writer {
-    var o = json.put_key(heap, w, "type");
-    if nullable {
-        o = json.begin_array(heap, o);
-        o = json.put_string(heap, o, name);
-        o = json.put_string(heap, o, "null");
-        o = json.end_array(heap, o);
-    } else {
-        o = json.put_string(heap, o, name);
-    }
-    return o;
-}
-
-fn write_node[&h, &s](heap: &!h Heap, sc: &s Schema, node: int, w: json.Writer) -> [heap] json.Writer {
-    let kind = node_at(sc, node, 0);
-    let nullable = node_at(sc, node, 1) & flag_nullable() != 0;
-    var o = json.begin_object(heap, w);
-    if kind == kind_bool() {
-        o = write_type(heap, o, "boolean", nullable);
-    } else if kind == kind_number() {
-        o = write_type(heap, o, "number", nullable);
-    } else if kind == kind_int() {
-        o = write_type(heap, o, "integer", nullable);
-        if node_at(sc, node, 2) != int_min() {
-            o = json.put_key(heap, o, "minimum");
-            o = json.put_int(heap, o, node_at(sc, node, 2));
-        }
-        if node_at(sc, node, 3) != int_max() {
-            o = json.put_key(heap, o, "maximum");
-            o = json.put_int(heap, o, node_at(sc, node, 3));
-        }
-    } else if kind == kind_string() {
-        o = write_type(heap, o, "string", nullable);
-        let lo = node_at(sc, node, 2);
-        let hi = node_at(sc, node, 3);
-        if lo > 0 {
-            o = json.put_key(heap, o, "minLength");
-            o = json.put_int(heap, o, lo);
-        }
-        if hi != int_max() {
-            o = json.put_key(heap, o, "maxLength");
-            o = json.put_int(heap, o, hi);
-        }
-        if node_at(sc, node, 6) == 1 {
-            o = json.put_key(heap, o, "pattern");
-            o = json.put_string(heap, o, "^[^\\u0000]*$");
-        }
-        if node_at(sc, node, 4) >= 0 {
-            o = json.put_key(heap, o, "enum");
-            o = json.begin_array(heap, o);
-            var m = node_at(sc, node, 4);
-            let pool = buffer.bytes(sc.text);
-            while m >= 0 {
-                let off = vec.get(sc.members, m * member_width());
-                let n = vec.get(sc.members, m * member_width() + 1);
-                o = json.put_string(heap, o, pool[off..off + n]);
-                m = vec.get(sc.members, m * member_width() + 2);
-            }
-            if nullable {
-                o = json.put_null(heap, o);
-            }
-            o = json.end_array(heap, o);
-        }
-    } else if kind == kind_array() {
-        o = write_type(heap, o, "array", nullable);
-        o = json.put_key(heap, o, "items");
-        o = write_node(heap, sc, node_at(sc, node, 2), o);
-        if node_at(sc, node, 3) > 0 {
-            o = json.put_key(heap, o, "minItems");
-            o = json.put_int(heap, o, node_at(sc, node, 3));
-        }
-        if node_at(sc, node, 4) != int_max() {
-            o = json.put_key(heap, o, "maxItems");
-            o = json.put_int(heap, o, node_at(sc, node, 4));
-        }
-    } else if kind == kind_object() {
-        o = write_type(heap, o, "object", nullable);
-        o = json.put_key(heap, o, "properties");
-        o = json.begin_object(heap, o);
-        var f = node_at(sc, node, 2);
-        var required = 0;
-        while f >= 0 {
-            o = json.put_key(heap, o, field_name(sc, f));
-            o = write_node(heap, sc, vec.get(sc.fields, f * field_width() + 2), o);
-            required = required + vec.get(sc.fields, f * field_width() + 3);
-            f = vec.get(sc.fields, f * field_width() + 4);
-        }
-        o = json.end_object(heap, o);
-        if required > 0 {
-            o = json.put_key(heap, o, "required");
-            o = json.begin_array(heap, o);
-            f = node_at(sc, node, 2);
-            while f >= 0 {
-                if vec.get(sc.fields, f * field_width() + 3) == 1 {
-                    o = json.put_string(heap, o, field_name(sc, f));
-                }
-                f = vec.get(sc.fields, f * field_width() + 4);
-            }
-            o = json.end_array(heap, o);
-        }
-        if node_at(sc, node, 4) == 1 {
-            o = json.put_key(heap, o, "additionalProperties");
-            o = json.put_bool(heap, o, false);
-        }
-    }
-    return json.end_object(heap, o);
-}
-
-// The JSON Schema for schema node `root`, compact. Deterministic: members, fields
-// and `required` come out in the order they were added, so the same schema is the
-// same bytes on every run and can be hashed, diffed and checked in.
-//
-// It says what `validate` accepts. A nullable string with choices lists `null`
-// among its `enum` members, because `enum` constrains every type.
-pub fn json_schema[&h, &s](heap: &!h Heap, sc: &s Schema, root: int) -> [heap] buffer.Buffer {
-    return json.finish(write_node(heap, sc, root, json.writer(heap, 256)));
 }

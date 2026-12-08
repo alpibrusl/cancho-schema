@@ -5,7 +5,7 @@ import schema;
 
 // `validate` -- the whole of cancho-schema in one runnable program.
 //
-//     cancho run --std examples/validate.cho src/schema.cho
+//     cancho run --std examples/validate.cho src/*.cho
 //
 // A `User` schema is built once, as data. Four request bodies are then checked
 // against it (each one: parse with std.json, `schema.validate`, and either "ok"
