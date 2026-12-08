@@ -1,0 +1,1406 @@
+module schema;
+
+// `pattern` -- a string node's regular expression (`docs/design.md` §15).
+//
+// The second file of the module `schema` (`src/schema.cho` is the first: its imports are the
+// module's, written once, there). `std` has no regular expressions, so this file has the smallest
+// engine the keyword needs, for a stated subset of ECMA-262:
+//
+//   * literals (any code point but `^ $ \ . * + ? ( ) [ ] { } |`), `.`, classes `[...]` and
+//     `[^...]` with ranges, the escapes `\d \D \w \W \s \S \n \t \r \f \v \0 \xHH \uXXXX` (a
+//     surrogate pair of `\u` escapes is one code point) and `\` before any of the syntax
+//     characters or `/` (and `-` inside a class);
+//   * `^` and `$` (the start and the end of the text: no multiline mode), anywhere;
+//   * `* + ? {n} {n,} {n,m}`, greedy or lazy (`*?`: the same set of texts matches either way);
+//   * groups `( )` and `(?: )`, and alternation `|`.
+//
+// Refused, each with its rule tag (`rule`): back-references (`\1`, `\k<..>`), lookaround
+// (`(?=`, `(?!`, `(?<=`, `(?<!`), and what else is not in the list (`\b`, `\B`, `\p{..}`, `\c`,
+// `\u{..}`, named groups, an octal `\01`, a lone surrogate, an empty class `[]`, a brace or bracket
+// that is not part of a quantifier or class).
+//
+// Matching is JSON Schema's: unanchored (the pattern may match anywhere in the text), on code
+// points (as the `u` flag and Python's `re` read a text). The pattern is compiled when it is
+// declared -- parsed, made a Thompson NFA, then a DFA by subset construction -- and the DFA is what
+// is stored, so matching is one table step per code point after a binary search of the
+// character intervals: no backtracking, no allocation, and time linear in the text. What makes the
+// DFA large is refused at declaration (`schema.pattern.size`), so the work and the memory of
+// declaring one are bounded too.
+
+// ---------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------
+
+// The rule tag of a refusal code: what `pattern_take` (and, in §16, `def_take`) answer.
+pub fn rule(code: int) -> [] &static [byte] {
+    if code == 1 {
+        return "schema.node";
+    }
+    if code == 2 {
+        return "schema.pattern.kind";
+    }
+    if code == 3 {
+        return "schema.pattern.twice";
+    }
+    if code == 4 {
+        return "schema.pattern.syntax";
+    }
+    if code == 5 {
+        return "schema.pattern.backreference";
+    }
+    if code == 6 {
+        return "schema.pattern.lookaround";
+    }
+    if code == 7 {
+        return "schema.pattern.unsupported";
+    }
+    if code == 8 {
+        return "schema.pattern.size";
+    }
+    return "";
+}
+
+fn rule_node() -> [] int {
+    return 1;
+}
+
+fn rule_kind() -> [] int {
+    return 2;
+}
+
+fn rule_twice() -> [] int {
+    return 3;
+}
+
+fn rule_syntax() -> [] int {
+    return 4;
+}
+
+fn rule_backreference() -> [] int {
+    return 5;
+}
+
+fn rule_lookaround() -> [] int {
+    return 6;
+}
+
+fn rule_unsupported() -> [] int {
+    return 7;
+}
+
+fn rule_size() -> [] int {
+    return 8;
+}
+
+// The limits past which a pattern is `schema.pattern.size`.
+fn max_pattern_bytes() -> [] int {
+    return 1024;
+}
+
+// The largest `n` or `m` of `{n,m}`.
+fn max_count() -> [] int {
+    return 1000;
+}
+
+// Groups inside groups: the parser and the compiler recurse once per level.
+fn max_depth() -> [] int {
+    return 32;
+}
+
+fn max_states() -> [] int {
+    return 512;
+}
+
+fn max_intervals() -> [] int {
+    return 256;
+}
+
+fn max_dfa() -> [] int {
+    return 256;
+}
+
+// Calls of `compile_node` for one pattern.
+fn max_steps() -> [] int {
+    return 100000;
+}
+
+fn max_code_point() -> [] int {
+    return 1114111;
+}
+
+// Bits used per int of a bit set: fewer than 63, so no shift reaches the sign.
+fn word_bits() -> [] int {
+    return 62;
+}
+
+// ---------------------------------------------------------------------
+// Parsing: the pattern's bytes to a syntax tree
+// ---------------------------------------------------------------------
+//
+// The parser works in slices it is handed, not on the heap: `st` holds its state, `ast` the
+// tree, `rg` the ranges of every set, `tmp` the ranges of the class being read.
+//
+//   st[0] position in the pattern     st[1] the first refusal (0: none)   st[2] group depth
+//   st[3] tree nodes                  st[4] range pairs in `rg`           st[5] pairs in `tmp`
+//   st[6] NFA states                  st[7] intervals (`build_dfa`)       st[8] `compile_node` calls
+//
+// A tree node is five ints: what it is, three that mean different things per kind, and the next
+// node of the list it is in. A set: (first pair in `rg`, how many). A sequence and an alternation:
+// their first child, the children chained by `next` -- last first, because the compiler builds an
+// NFA from its end. A repetition: (child, min, max or -1).
+
+fn ast_width() -> [] int {
+    return 5;
+}
+
+fn op_set() -> [] int {
+    return 1;
+}
+
+fn op_seq() -> [] int {
+    return 2;
+}
+
+fn op_alt() -> [] int {
+    return 3;
+}
+
+fn op_rep() -> [] int {
+    return 4;
+}
+
+fn op_bol() -> [] int {
+    return 5;
+}
+
+fn op_eol() -> [] int {
+    return 6;
+}
+
+fn refuse[&s](st: &!s [int], code: int) -> [] int {
+    if st[1] == 0 {
+        st[1] = code;
+    }
+    return 0;
+}
+
+// The byte at the position, or -1 at the end.
+fn peek[&p, &s](p: &p [byte], st: &!s [int]) -> [] int {
+    if st[0] < len(p) {
+        return int_of(p[st[0]]);
+    }
+    return 0 - 1;
+}
+
+fn byte_at[&p](p: &p [byte], i: int) -> [] int {
+    if i >= 0 && i < len(p) {
+        return int_of(p[i]);
+    }
+    return 0 - 1;
+}
+
+fn new_ast[&s, &a](st: &!s [int], ast: &!a [int], op: int, a: int, b: int, c: int) -> [] int {
+    let id = st[3];
+    if (id + 1) * ast_width() > len(ast) {
+        refuse(st, rule_size());
+        return 0 - 1;
+    }
+    let base = id * ast_width();
+    ast[base] = op;
+    ast[base + 1] = a;
+    ast[base + 2] = b;
+    ast[base + 3] = c;
+    ast[base + 4] = 0 - 1;
+    st[3] = id + 1;
+    return id;
+}
+
+// The code point whose UTF-8 starts at `p[i]`, and how many bytes it takes; (-1, 1) if the bytes
+// there are not well formed (shortest forms only, no surrogate, nothing past U+10FFFF).
+fn utf8_at[&p](p: &p [byte], i: int) -> [] (int, int) {
+    let c = byte_at(p, i);
+    if c < 0 {
+        return (0 - 1, 1);
+    }
+    if c < 128 {
+        return (c, 1);
+    }
+    var need = 0;
+    var cp = 0;
+    if c >= 194 && c <= 223 {
+        need = 1;
+        cp = c & 31;
+    } else if c >= 224 && c <= 239 {
+        need = 2;
+        cp = c & 15;
+    } else if c >= 240 && c <= 244 {
+        need = 3;
+        cp = c & 7;
+    } else {
+        return (0 - 1, 1);
+    }
+    var k = 1;
+    while k <= need {
+        let b = byte_at(p, i + k);
+        if b < 0 || b & 192 != 128 {
+            return (0 - 1, 1);
+        }
+        cp = cp * 64 + (b & 63);
+        k = k + 1;
+    }
+    if need == 2 && cp < 2048 || need == 3 && (cp < 65536 || cp > 1114111) || cp >= 55296 && cp <= 57343 {
+        return (0 - 1, 1);
+    }
+    return (cp, need + 1);
+}
+
+fn hex_digit(c: int) -> [] int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0 - 1;
+}
+
+// The value of the `n` hex digits at `p[i..i + n]`, or -1.
+fn hex_at[&p](p: &p [byte], i: int, n: int) -> [] int {
+    var v = 0;
+    var k = 0;
+    while k < n {
+        let d = hex_digit(byte_at(p, i + k));
+        if d < 0 {
+            return 0 - 1;
+        }
+        v = v * 16 + d;
+        k = k + 1;
+    }
+    return v;
+}
+
+fn is_syntax_char(c: int) -> [] bool {
+    // ^ $ \ . * + ? ( ) [ ] { } | /
+    return c == 94 || c == 36 || c == 92 || c == 46 || c == 42 || c == 43 || c == 63 || c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 124 || c == 47;
+}
+
+// The escape whose backslash is at the position: a code point (>= 0), or a class (-2 `\d`, -3
+// `\D`, -4 `\w`, -5 `\W`, -6 `\s`, -7 `\S`), or -1 with the refusal recorded. Moves past it.
+fn escape_value[&p, &s](p: &p [byte], st: &!s [int], in_class: bool) -> [] int {
+    let i = st[0] + 1;
+    let e = byte_at(p, i);
+    if e < 0 {
+        refuse(st, rule_syntax());
+        return 0 - 1;
+    }
+    st[0] = i + 1;
+    if e == 100 {
+        return 0 - 2;
+    }
+    if e == 68 {
+        return 0 - 3;
+    }
+    if e == 119 {
+        return 0 - 4;
+    }
+    if e == 87 {
+        return 0 - 5;
+    }
+    if e == 115 {
+        return 0 - 6;
+    }
+    if e == 83 {
+        return 0 - 7;
+    }
+    if e == 110 {
+        return 10;
+    }
+    if e == 116 {
+        return 9;
+    }
+    if e == 114 {
+        return 13;
+    }
+    if e == 102 {
+        return 12;
+    }
+    if e == 118 {
+        return 11;
+    }
+    if e == 48 {
+        let d = byte_at(p, st[0]);
+        if d >= 48 && d <= 57 {
+            refuse(st, rule_unsupported());
+            return 0 - 1;
+        }
+        return 0;
+    }
+    if e >= 49 && e <= 57 || e == 107 {
+        refuse(st, rule_backreference());
+        return 0 - 1;
+    }
+    if e == 98 && in_class {
+        return 8;
+    }
+    if e == 98 || e == 66 || e == 99 || e == 112 || e == 80 {
+        refuse(st, rule_unsupported());
+        return 0 - 1;
+    }
+    if e == 120 {
+        let v = hex_at(p, st[0], 2);
+        if v < 0 {
+            refuse(st, rule_syntax());
+            return 0 - 1;
+        }
+        st[0] = st[0] + 2;
+        return v;
+    }
+    if e == 117 {
+        if byte_at(p, st[0]) == 123 {
+            refuse(st, rule_unsupported());
+            return 0 - 1;
+        }
+        let h = hex_at(p, st[0], 4);
+        if h < 0 {
+            refuse(st, rule_syntax());
+            return 0 - 1;
+        }
+        st[0] = st[0] + 4;
+        if h >= 55296 && h <= 56319 {
+            let j = st[0];
+            let l = hex_at(p, j + 2, 4);
+            if byte_at(p, j) == 92 && byte_at(p, j + 1) == 117 && l >= 56320 && l <= 57343 {
+                st[0] = j + 6;
+                return 65536 + (h - 55296) * 1024 + (l - 56320);
+            }
+            refuse(st, rule_unsupported());
+            return 0 - 1;
+        }
+        if h >= 56320 && h <= 57343 {
+            refuse(st, rule_unsupported());
+            return 0 - 1;
+        }
+        return h;
+    }
+    if is_syntax_char(e) || e == 45 && in_class {
+        return e;
+    }
+    refuse(st, rule_syntax());
+    return 0 - 1;
+}
+
+fn tmp_add[&s, &t](st: &!s [int], tmp: &!t [int], lo: int, hi: int) -> [] int {
+    let n = st[5];
+    if (n + 1) * 2 > len(tmp) {
+        refuse(st, rule_size());
+        return 0;
+    }
+    tmp[n * 2] = lo;
+    tmp[n * 2 + 1] = hi;
+    st[5] = n + 1;
+    return 0;
+}
+
+// The ranges of `\d` (-2), `\w` (-4) and `\s` (-6), or of their complements (-3, -5, -7), as
+// ECMA-262 has them: `\d` and `\w` are ASCII, `\s` is its WhiteSpace and LineTerminator.
+fn tmp_add_class[&s, &t](st: &!s [int], tmp: &!t [int], code: int) -> [] int {
+    let top = max_code_point();
+    if code == 0 - 2 {
+        tmp_add(st, tmp, 48, 57);
+    } else if code == 0 - 3 {
+        tmp_add(st, tmp, 0, 47);
+        tmp_add(st, tmp, 58, top);
+    } else if code == 0 - 4 {
+        tmp_add(st, tmp, 48, 57);
+        tmp_add(st, tmp, 65, 90);
+        tmp_add(st, tmp, 95, 95);
+        tmp_add(st, tmp, 97, 122);
+    } else if code == 0 - 5 {
+        tmp_add(st, tmp, 0, 47);
+        tmp_add(st, tmp, 58, 64);
+        tmp_add(st, tmp, 91, 94);
+        tmp_add(st, tmp, 96, 96);
+        tmp_add(st, tmp, 123, top);
+    } else if code == 0 - 6 {
+        tmp_add(st, tmp, 9, 13);
+        tmp_add(st, tmp, 32, 32);
+        tmp_add(st, tmp, 160, 160);
+        tmp_add(st, tmp, 5760, 5760);
+        tmp_add(st, tmp, 8192, 8202);
+        tmp_add(st, tmp, 8232, 8233);
+        tmp_add(st, tmp, 8239, 8239);
+        tmp_add(st, tmp, 8287, 8287);
+        tmp_add(st, tmp, 12288, 12288);
+        tmp_add(st, tmp, 65279, 65279);
+    } else if code == 0 - 7 {
+        tmp_add(st, tmp, 0, 8);
+        tmp_add(st, tmp, 14, 31);
+        tmp_add(st, tmp, 33, 159);
+        tmp_add(st, tmp, 161, 5759);
+        tmp_add(st, tmp, 5761, 8191);
+        tmp_add(st, tmp, 8203, 8231);
+        tmp_add(st, tmp, 8234, 8238);
+        tmp_add(st, tmp, 8240, 8286);
+        tmp_add(st, tmp, 8288, 12287);
+        tmp_add(st, tmp, 12289, 65278);
+        tmp_add(st, tmp, 65280, top);
+    }
+    return 0;
+}
+
+// `.`: every code point but the line terminators U+000A, U+000D, U+2028 and U+2029.
+fn tmp_add_dot[&s, &t](st: &!s [int], tmp: &!t [int]) -> [] int {
+    tmp_add(st, tmp, 0, 9);
+    tmp_add(st, tmp, 11, 12);
+    tmp_add(st, tmp, 14, 8231);
+    tmp_add(st, tmp, 8234, max_code_point());
+    return 0;
+}
+
+// Make the ranges in `tmp` a set node: sorted, overlapping and adjacent ones merged, complemented
+// if `negate`, copied to `rg`. Empties `tmp`.
+fn set_of_tmp[&s, &a, &g, &t](st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int], negate: bool) -> [] int {
+    let n = st[5];
+    st[5] = 0;
+    // Insertion sort by the low end: a class has few ranges.
+    var i = 1;
+    while i < n {
+        let lo = tmp[i * 2];
+        let hi = tmp[i * 2 + 1];
+        var j = i - 1;
+        while j >= 0 && tmp[j * 2] > lo {
+            tmp[(j + 1) * 2] = tmp[j * 2];
+            tmp[(j + 1) * 2 + 1] = tmp[j * 2 + 1];
+            j = j - 1;
+        }
+        tmp[(j + 1) * 2] = lo;
+        tmp[(j + 1) * 2 + 1] = hi;
+        i = i + 1;
+    }
+    // Merge in place.
+    var m = 0;
+    i = 0;
+    while i < n {
+        let lo = tmp[i * 2];
+        let hi = tmp[i * 2 + 1];
+        if m > 0 && lo <= tmp[(m - 1) * 2 + 1] + 1 {
+            if hi > tmp[(m - 1) * 2 + 1] {
+                tmp[(m - 1) * 2 + 1] = hi;
+            }
+        } else {
+            tmp[m * 2] = lo;
+            tmp[m * 2 + 1] = hi;
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+    let first = st[4];
+    var count = 0;
+    if negate {
+        // The gaps between the ranges, and before the first and after the last.
+        var next = 0;
+        i = 0;
+        while i <= m {
+            var lo = next;
+            var hi = max_code_point();
+            if i < m {
+                hi = tmp[i * 2] - 1;
+                next = tmp[i * 2 + 1] + 1;
+            } else {
+                lo = next;
+            }
+            if lo <= hi {
+                if (first + count + 1) * 2 > len(rg) {
+                    refuse(st, rule_size());
+                } else {
+                    rg[(first + count) * 2] = lo;
+                    rg[(first + count) * 2 + 1] = hi;
+                    count = count + 1;
+                }
+            }
+            i = i + 1;
+        }
+    } else {
+        i = 0;
+        while i < m {
+            if (first + count + 1) * 2 > len(rg) {
+                refuse(st, rule_size());
+            } else {
+                rg[(first + count) * 2] = tmp[i * 2];
+                rg[(first + count) * 2 + 1] = tmp[i * 2 + 1];
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+    }
+    st[4] = first + count;
+    return new_ast(st, ast, op_set(), first, count, 0);
+}
+
+// One member of a class: a code point (>= 0), a class escape (<= -2), or -1 refused. Moves past it.
+fn class_atom[&p, &s](p: &p [byte], st: &!s [int]) -> [] int {
+    if peek(p, st) == 92 {
+        return escape_value(p, st, true);
+    }
+    let (cp, width) = utf8_at(p, st[0]);
+    if cp < 0 {
+        refuse(st, rule_syntax());
+        return 0 - 1;
+    }
+    st[0] = st[0] + width;
+    return cp;
+}
+
+// `[...]`, the position at the `[`.
+fn parse_class[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] int {
+    st[0] = st[0] + 1;
+    var negate = false;
+    if peek(p, st) == 94 {
+        negate = true;
+        st[0] = st[0] + 1;
+    }
+    // `[]` and `[^]` are ECMA-262 (nothing, everything), and a `]` there is a literal to Python's `re`:
+    // a text two engines read differently is not one this subset takes.
+    if peek(p, st) == 93 {
+        refuse(st, rule_unsupported());
+        return 0 - 1;
+    }
+    st[5] = 0;
+    var open = true;
+    while open && st[1] == 0 {
+        let c = peek(p, st);
+        if c < 0 {
+            refuse(st, rule_syntax());
+        } else if c == 93 {
+            st[0] = st[0] + 1;
+            open = false;
+        } else {
+            let lo = class_atom(p, st);
+            if st[1] == 0 {
+                if peek(p, st) == 45 && byte_at(p, st[0] + 1) >= 0 && byte_at(p, st[0] + 1) != 93 {
+                    st[0] = st[0] + 1;
+                    let hi = class_atom(p, st);
+                    if st[1] == 0 {
+                        if lo < 0 || hi < 0 || lo > hi {
+                            refuse(st, rule_syntax());
+                        } else {
+                            tmp_add(st, tmp, lo, hi);
+                        }
+                    }
+                } else if lo >= 0 {
+                    tmp_add(st, tmp, lo, lo);
+                } else {
+                    tmp_add_class(st, tmp, lo);
+                }
+            }
+        }
+    }
+    if st[1] != 0 {
+        return 0 - 1;
+    }
+    return set_of_tmp(st, ast, rg, tmp, negate);
+}
+
+fn is_quantifier(c: int) -> [] bool {
+    return c == 42 || c == 43 || c == 63 || c == 123;
+}
+
+// One atom: (its node, whether a quantifier may follow it).
+fn parse_atom[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] (int, bool) {
+    let c = peek(p, st);
+    if c == 40 {
+        st[0] = st[0] + 1;
+        if peek(p, st) == 63 {
+            let q = byte_at(p, st[0] + 1);
+            let r = byte_at(p, st[0] + 2);
+            if q == 58 {
+                st[0] = st[0] + 2;
+            } else if q == 61 || q == 33 || q == 60 && (r == 61 || r == 33) {
+                refuse(st, rule_lookaround());
+            } else {
+                refuse(st, rule_unsupported());
+            }
+        }
+        if st[1] != 0 {
+            return (0 - 1, false);
+        }
+        st[2] = st[2] + 1;
+        if st[2] > max_depth() {
+            refuse(st, rule_size());
+            return (0 - 1, false);
+        }
+        let inner = parse_alt(p, st, ast, rg, tmp);
+        st[2] = st[2] - 1;
+        if st[1] == 0 {
+            if peek(p, st) == 41 {
+                st[0] = st[0] + 1;
+            } else {
+                refuse(st, rule_syntax());
+            }
+        }
+        return (inner, true);
+    }
+    if c == 91 {
+        return (parse_class(p, st, ast, rg, tmp), true);
+    }
+    if c == 46 {
+        st[0] = st[0] + 1;
+        st[5] = 0;
+        tmp_add_dot(st, tmp);
+        return (set_of_tmp(st, ast, rg, tmp, false), true);
+    }
+    if c == 94 {
+        st[0] = st[0] + 1;
+        return (new_ast(st, ast, op_bol(), 0, 0, 0), false);
+    }
+    if c == 36 {
+        st[0] = st[0] + 1;
+        return (new_ast(st, ast, op_eol(), 0, 0, 0), false);
+    }
+    if c == 92 {
+        let v = escape_value(p, st, false);
+        if st[1] != 0 {
+            return (0 - 1, false);
+        }
+        st[5] = 0;
+        if v >= 0 {
+            tmp_add(st, tmp, v, v);
+        } else {
+            tmp_add_class(st, tmp, v);
+        }
+        return (set_of_tmp(st, ast, rg, tmp, false), true);
+    }
+    // A quantifier with nothing to repeat, and a `]` or `}` outside what it closes.
+    if is_quantifier(c) || c == 93 || c == 125 {
+        refuse(st, rule_syntax());
+        return (0 - 1, false);
+    }
+    let (cp, width) = utf8_at(p, st[0]);
+    if cp < 0 {
+        refuse(st, rule_syntax());
+        return (0 - 1, false);
+    }
+    st[0] = st[0] + width;
+    st[5] = 0;
+    tmp_add(st, tmp, cp, cp);
+    return (set_of_tmp(st, ast, rg, tmp, false), true);
+}
+
+// Decimal digits at the position (at least one), capped past `max_count()` so nothing overflows;
+// -1 if there is none.
+fn count_at[&p, &s](p: &p [byte], st: &!s [int]) -> [] int {
+    var n = 0 - 1;
+    var c = peek(p, st);
+    while c >= 48 && c <= 57 {
+        if n < 0 {
+            n = 0;
+        }
+        if n <= max_count() {
+            n = n * 10 + (c - 48);
+        }
+        st[0] = st[0] + 1;
+        c = peek(p, st);
+    }
+    return n;
+}
+
+// An atom and the quantifier after it, if any.
+fn parse_quantified[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] int {
+    let (atom, can) = parse_atom(p, st, ast, rg, tmp);
+    if st[1] != 0 || !is_quantifier(peek(p, st)) {
+        return atom;
+    }
+    if !can {
+        refuse(st, rule_syntax());
+        return 0 - 1;
+    }
+    let c = peek(p, st);
+    var lo = 0;
+    var hi = 0 - 1;
+    st[0] = st[0] + 1;
+    if c == 43 {
+        lo = 1;
+    } else if c == 63 {
+        hi = 1;
+    } else if c == 123 {
+        lo = count_at(p, st);
+        if lo < 0 {
+            refuse(st, rule_syntax());
+        } else if peek(p, st) == 125 {
+            hi = lo;
+            st[0] = st[0] + 1;
+        } else if peek(p, st) == 44 {
+            st[0] = st[0] + 1;
+            if peek(p, st) == 125 {
+                st[0] = st[0] + 1;
+            } else {
+                hi = count_at(p, st);
+                if hi < 0 || peek(p, st) != 125 {
+                    refuse(st, rule_syntax());
+                } else {
+                    st[0] = st[0] + 1;
+                    if hi < lo {
+                        refuse(st, rule_syntax());
+                    }
+                }
+            }
+        } else {
+            refuse(st, rule_syntax());
+        }
+        if lo > max_count() || hi > max_count() {
+            refuse(st, rule_size());
+        }
+    }
+    if st[1] != 0 {
+        return 0 - 1;
+    }
+    // Lazy is the same set of texts.
+    if peek(p, st) == 63 {
+        st[0] = st[0] + 1;
+    }
+    // A quantifier after this one (`a**`, `a{2}{3}`, a syntax error in ECMA-262) is refused by
+    // `parse_atom`, as a quantifier with nothing to repeat.
+    return new_ast(st, ast, op_rep(), atom, lo, hi);
+}
+
+// Atoms up to a `|`, a `)` or the end.
+fn parse_seq[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] int {
+    let seq = new_ast(st, ast, op_seq(), 0 - 1, 0, 0);
+    var head = 0 - 1;
+    var c = peek(p, st);
+    while st[1] == 0 && c >= 0 && c != 124 && c != 41 {
+        let n = parse_quantified(p, st, ast, rg, tmp);
+        if n >= 0 {
+            ast[n * ast_width() + 4] = head;
+            head = n;
+        }
+        c = peek(p, st);
+    }
+    if seq >= 0 {
+        ast[seq * ast_width() + 1] = head;
+    }
+    return seq;
+}
+
+fn parse_alt[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] int {
+    let first = parse_seq(p, st, ast, rg, tmp);
+    if st[1] != 0 || peek(p, st) != 124 {
+        return first;
+    }
+    let alt = new_ast(st, ast, op_alt(), 0 - 1, 0, 0);
+    var head = first;
+    while st[1] == 0 && peek(p, st) == 124 {
+        st[0] = st[0] + 1;
+        let n = parse_seq(p, st, ast, rg, tmp);
+        if n >= 0 {
+            ast[n * ast_width() + 4] = head;
+            head = n;
+        }
+    }
+    if alt >= 0 {
+        ast[alt * ast_width() + 1] = head;
+    }
+    return alt;
+}
+
+// ---------------------------------------------------------------------
+// Compiling: the tree to a Thompson NFA
+// ---------------------------------------------------------------------
+//
+// A state is three ints: what it is, and two successors. A character state: (its set node, next);
+// a split: (one, the other); `^` and `$`: (0, next); the match: nothing. Built from the end: each
+// node is compiled with the state that follows it already made.
+
+fn nfa_width() -> [] int {
+    return 3;
+}
+
+fn st_char() -> [] int {
+    return 1;
+}
+
+fn st_split() -> [] int {
+    return 2;
+}
+
+fn st_bol() -> [] int {
+    return 3;
+}
+
+fn st_eol() -> [] int {
+    return 4;
+}
+
+fn st_match() -> [] int {
+    return 5;
+}
+
+fn new_state[&s, &n](st: &!s [int], nfa: &!n [int], op: int, x: int, y: int) -> [] int {
+    let id = st[6];
+    if (id + 1) * nfa_width() > len(nfa) {
+        refuse(st, rule_size());
+        return 0 - 1;
+    }
+    nfa[id * nfa_width()] = op;
+    nfa[id * nfa_width() + 1] = x;
+    nfa[id * nfa_width() + 2] = y;
+    st[6] = id + 1;
+    return id;
+}
+
+// The first state of `node`, whose matches continue at `out`. Every loop stops at the first
+// refusal, so a `{1000}` inside a `{1000}` that is too large costs one refusal, not a million calls.
+fn compile_node[&s, &a, &n](st: &!s [int], ast: &a [int], nfa: &!n [int], node: int, out: int) -> [] int {
+    if st[1] != 0 || node < 0 {
+        return out;
+    }
+    // A repetition of something that makes no state (`(?:){1000}`) makes no state either: the cap
+    // on states does not bound the calls, so they are counted.
+    st[8] = st[8] + 1;
+    if st[8] > max_steps() {
+        refuse(st, rule_size());
+        return out;
+    }
+    let base = node * ast_width();
+    let op = ast[base];
+    if op == op_set() {
+        return new_state(st, nfa, st_char(), node, out);
+    }
+    if op == op_bol() {
+        return new_state(st, nfa, st_bol(), 0, out);
+    }
+    if op == op_eol() {
+        return new_state(st, nfa, st_eol(), 0, out);
+    }
+    if op == op_seq() {
+        var s = out;
+        var c = ast[base + 1];
+        while c >= 0 && st[1] == 0 {
+            s = compile_node(st, ast, nfa, c, s);
+            c = ast[c * ast_width() + 4];
+        }
+        return s;
+    }
+    if op == op_alt() {
+        var c = ast[base + 1];
+        var s = compile_node(st, ast, nfa, c, out);
+        c = ast[c * ast_width() + 4];
+        while c >= 0 && st[1] == 0 {
+            let other = compile_node(st, ast, nfa, c, out);
+            s = new_state(st, nfa, st_split(), other, s);
+            c = ast[c * ast_width() + 4];
+        }
+        return s;
+    }
+    // A repetition: `min` copies, then either a loop or `max - min` optional copies.
+    let child = ast[base + 1];
+    let lo = ast[base + 2];
+    let hi = ast[base + 3];
+    var s = out;
+    if hi < 0 {
+        let again = new_state(st, nfa, st_split(), 0 - 1, out);
+        let body = compile_node(st, ast, nfa, child, again);
+        if again >= 0 && st[1] == 0 {
+            nfa[again * nfa_width() + 1] = body;
+        }
+        s = again;
+    } else {
+        var k = 0;
+        while k < hi - lo && st[1] == 0 {
+            let once = compile_node(st, ast, nfa, child, s);
+            s = new_state(st, nfa, st_split(), once, out);
+            k = k + 1;
+        }
+    }
+    var k = 0;
+    while k < lo && st[1] == 0 {
+        s = compile_node(st, ast, nfa, child, s);
+        k = k + 1;
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------
+// The DFA: subset construction over intervals of code points
+// ---------------------------------------------------------------------
+//
+// The code points are cut into intervals at every end of every range the pattern names, so that
+// within an interval every set says the same thing; `cuts` holds the first code point of each
+// (the first is 0). A DFA state is the set of NFA states the text so far can be in, closed over
+// the moves that read nothing; as the search is unanchored, every step adds the start's closure
+// again. A state that holds the match accepts at once (and is not left); one whose closure over
+// `$` does accepts at the end of the text. `^` holds only in the first state, which is never
+// shared with a later one.
+
+fn bit_get[&b](b: &b [int], off: int, i: int) -> [] bool {
+    return b[off + i / word_bits()] >> i % word_bits() & 1 == 1;
+}
+
+fn bit_set[&b](b: &!b [int], off: int, i: int) -> [] int {
+    let w = off + i / word_bits();
+    b[w] = b[w] | 1 << i % word_bits();
+    return 0;
+}
+
+// Add the cut `at` to the sorted, distinct `cuts[0..st[7]]`.
+fn add_cut[&s, &c](st: &!s [int], cuts: &!c [int], at: int) -> [] int {
+    let n = st[7];
+    var i = 0;
+    while i < n && cuts[i] < at {
+        i = i + 1;
+    }
+    if i < n && cuts[i] == at {
+        return 0;
+    }
+    if n >= len(cuts) {
+        refuse(st, rule_size());
+        return 0;
+    }
+    var j = n;
+    while j > i {
+        cuts[j] = cuts[j - 1];
+        j = j - 1;
+    }
+    cuts[i] = at;
+    st[7] = n + 1;
+    return 0;
+}
+
+// Whether the set node `set` holds the code point `cp` (its ranges are sorted and apart).
+fn set_holds[&a, &g](ast: &a [int], rg: &g [int], set: int, cp: int) -> [] bool {
+    var lo = ast[set * ast_width() + 1];
+    var hi = lo + ast[set * ast_width() + 2] - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if cp < rg[mid * 2] {
+            hi = mid - 1;
+        } else if cp > rg[mid * 2 + 1] {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Close the set at `b[from..]` over the moves that read nothing into `b[to..]` (`^` only if
+// `bol`, `$` only if `eol`). `b[stack..]` is room for one entry per NFA state.
+fn closure[&n, &b](nfa: &n [int], count: int, words: int, b: &!b [int], from: int, to: int, stack: int, bol: bool, eol: bool) -> [] int {
+    var w = 0;
+    while w < words {
+        b[to + w] = 0;
+        w = w + 1;
+    }
+    var top = 0;
+    var i = 0;
+    while i < count {
+        if bit_get(b, from, i) && !bit_get(b, to, i) {
+            bit_set(b, to, i);
+            b[stack + top] = i;
+            top = top + 1;
+        }
+        i = i + 1;
+    }
+    while top > 0 {
+        top = top - 1;
+        let s = b[stack + top];
+        let op = nfa[s * nfa_width()];
+        var x = 0 - 1;
+        var y = 0 - 1;
+        if op == st_split() {
+            x = nfa[s * nfa_width() + 1];
+            y = nfa[s * nfa_width() + 2];
+        } else if op == st_bol() && bol || op == st_eol() && eol {
+            y = nfa[s * nfa_width() + 2];
+        }
+        if x >= 0 && !bit_get(b, to, x) {
+            bit_set(b, to, x);
+            b[stack + top] = x;
+            top = top + 1;
+        }
+        if y >= 0 && !bit_get(b, to, y) {
+            bit_set(b, to, y);
+            b[stack + top] = y;
+            top = top + 1;
+        }
+    }
+    return 0;
+}
+
+// Build the DFA for the NFA whose start is `start` and match `accept`, and append it to `out` after
+// a header: the pattern's place in the text pool, the number of intervals K and of states D, the K
+// cuts, then per state its flags (1 accepts now, 2 accepts at the end) and its K successors.
+fn build_dfa[&h, &s, &a, &g, &n](heap: &!h Heap, out: vec.Vec[int], st: &!s [int], ast: &a [int], rg: &g [int], nfa: &n [int], start: int, accept: int, text_off: int, text_len: int) -> [heap] vec.Vec[int] {
+    let count = st[6];
+    // The cuts: 0 and both ends of every range of every set a character state reads.
+    let cuts_box = box_slice(heap, max_intervals(), 0);
+    var o = out;
+    borrow mut cuts_box as &!cw in {
+        let cuts = contents(cw);
+        st[7] = 0;
+        add_cut(st, cuts, 0);
+        var i = 0;
+        while i < count && st[1] == 0 {
+            if nfa[i * nfa_width()] == st_char() {
+                let set = nfa[i * nfa_width() + 1];
+                let first = ast[set * ast_width() + 1];
+                var r = 0;
+                while r < ast[set * ast_width() + 2] && st[1] == 0 {
+                    add_cut(st, cuts, rg[(first + r) * 2]);
+                    let after = rg[(first + r) * 2 + 1] + 1;
+                    if after <= max_code_point() {
+                        add_cut(st, cuts, after);
+                    }
+                    r = r + 1;
+                }
+            }
+            i = i + 1;
+        }
+        let k = st[7];
+        let words = (count + word_bits() - 1) / word_bits();
+        // The work room: which interval each character state takes, the states' sets, their
+        // successors and flags, and four bit sets and a stack for `closure`.
+        let mem_at = 0;
+        let sets_at = mem_at + count * k;
+        let next_at = sets_at + max_dfa() * words;
+        let flags_at = next_at + max_dfa() * k;
+        let seed_at = flags_at + max_dfa();
+        let clo_at = seed_at + words;
+        let restart_at = clo_at + words;
+        let scratch_at = restart_at + words;
+        let stack_at = scratch_at + words;
+        let room = box_slice(heap, stack_at + count + 1, 0);
+        borrow mut room as &!rw in {
+            let b = contents(rw);
+            if st[1] == 0 {
+                i = 0;
+                while i < count {
+                    if nfa[i * nfa_width()] == st_char() {
+                        var c = 0;
+                        while c < k {
+                            if set_holds(ast, rg, nfa[i * nfa_width() + 1], cuts[c]) {
+                                b[mem_at + i * k + c] = 1;
+                            }
+                            c = c + 1;
+                        }
+                    }
+                    i = i + 1;
+                }
+                bit_set(b, seed_at, start);
+                closure(nfa, count, words, b, seed_at, sets_at, stack_at, true, false);
+                closure(nfa, count, words, b, seed_at, restart_at, stack_at, false, false);
+            }
+            var d = 0;
+            var states = 1;
+            while d < states && st[1] == 0 {
+                let here = sets_at + d * words;
+                let now = bit_get(b, here, accept);
+                var flags = 0;
+                if now {
+                    flags = 1;
+                }
+                closure(nfa, count, words, b, here, clo_at, stack_at, d == 0, true);
+                if bit_get(b, clo_at, accept) {
+                    flags = flags | 2;
+                }
+                b[flags_at + d] = flags;
+                var c = 0;
+                while c < k && st[1] == 0 {
+                    var target = d;
+                    if !now {
+                        var w = 0;
+                        while w < words {
+                            b[scratch_at + w] = 0;
+                            w = w + 1;
+                        }
+                        i = 0;
+                        while i < count {
+                            if b[mem_at + i * k + c] == 1 && bit_get(b, here, i) {
+                                bit_set(b, scratch_at, nfa[i * nfa_width() + 2]);
+                            }
+                            i = i + 1;
+                        }
+                        closure(nfa, count, words, b, scratch_at, clo_at, stack_at, false, false);
+                        w = 0;
+                        while w < words {
+                            b[clo_at + w] = b[clo_at + w] | b[restart_at + w];
+                            w = w + 1;
+                        }
+                        // The same set as a state after the first, or a new state.
+                        target = 0 - 1;
+                        var e = 1;
+                        while e < states && target < 0 {
+                            var same = true;
+                            w = 0;
+                            while w < words && same {
+                                same = b[sets_at + e * words + w] == b[clo_at + w];
+                                w = w + 1;
+                            }
+                            if same {
+                                target = e;
+                            }
+                            e = e + 1;
+                        }
+                        if target < 0 {
+                            if states >= max_dfa() {
+                                refuse(st, rule_size());
+                            } else {
+                                w = 0;
+                                while w < words {
+                                    b[sets_at + states * words + w] = b[clo_at + w];
+                                    w = w + 1;
+                                }
+                                target = states;
+                                states = states + 1;
+                            }
+                        }
+                    }
+                    b[next_at + d * k + c] = target;
+                    c = c + 1;
+                }
+                d = d + 1;
+            }
+            if st[1] == 0 {
+                o = vec.push(heap, o, text_off);
+                o = vec.push(heap, o, text_len);
+                o = vec.push(heap, o, k);
+                o = vec.push(heap, o, states);
+                var c = 0;
+                while c < k {
+                    o = vec.push(heap, o, cuts[c]);
+                    c = c + 1;
+                }
+                d = 0;
+                while d < states {
+                    o = vec.push(heap, o, b[flags_at + d]);
+                    c = 0;
+                    while c < k {
+                        o = vec.push(heap, o, b[next_at + d * k + c]);
+                        c = c + 1;
+                    }
+                    d = d + 1;
+                }
+            }
+        }
+        unbox_slice(heap, room);
+    }
+    unbox_slice(heap, cuts_box);
+    return o;
+}
+
+// Compile `pattern` and append its DFA to `out` (nothing is appended if it is refused). Answers
+// the vector and 0, or the refusal's code.
+fn compile_pattern[&h, &p](heap: &!h Heap, out: vec.Vec[int], pattern: &p [byte], text_off: int) -> [heap] (vec.Vec[int], int) {
+    if len(pattern) > max_pattern_bytes() {
+        return (out, rule_size());
+    }
+    let n = len(pattern);
+    let st_box = box_slice(heap, 16, 0);
+    let ast_box = box_slice(heap, ast_width() * (3 * n + 8), 0);
+    let rg_box = box_slice(heap, 2 * (8 * n + 16), 0);
+    let tmp_box = box_slice(heap, 2 * (8 * n + 16), 0);
+    let nfa_box = box_slice(heap, nfa_width() * max_states(), 0);
+    var o = out;
+    var code = 0;
+    borrow mut st_box as &!sw in {
+        let st = contents(sw);
+        borrow mut ast_box as &!aw in {
+            let ast = contents(aw);
+            borrow mut rg_box as &!gw in {
+                let rg = contents(gw);
+                borrow mut nfa_box as &!nw in {
+                    let nfa = contents(nw);
+                    var root = 0 - 1;
+                    borrow mut tmp_box as &!tw in {
+                        root = parse_alt(pattern, st, ast, rg, contents(tw));
+                    }
+                    // A `)` with no `(`: the parse stops at it.
+                    if st[1] == 0 && st[0] < n {
+                        refuse(st, rule_syntax());
+                    }
+                    let accept = new_state(st, nfa, st_match(), 0, 0);
+                    let start = compile_node(st, ast, nfa, root, accept);
+                    if st[1] == 0 {
+                        o = build_dfa(heap, o, st, ast, rg, nfa, start, accept, text_off, n);
+                    }
+                    code = st[1];
+                }
+            }
+        }
+    }
+    unbox_slice(heap, nfa_box);
+    unbox_slice(heap, tmp_box);
+    unbox_slice(heap, rg_box);
+    unbox_slice(heap, ast_box);
+    unbox_slice(heap, st_box);
+    return (o, code);
+}
+
+// ---------------------------------------------------------------------
+// Declaring
+// ---------------------------------------------------------------------
+
+// Whether `add_pattern(heap, s, node, pattern)` would take the pattern: 0, or the code of what is
+// wrong (`rule` names it): `node` is not a node (`schema.node`), not a string (`schema.pattern.kind`)
+// or already has a pattern (`schema.pattern.twice`); or the pattern is outside the subset this file
+// describes (`syntax`, `backreference`, `lookaround`, `unsupported`), or makes a DFA past the limits
+// (`size`). A program whose patterns come from its configuration asks this first.
+pub fn pattern_take[&h, &s, &p](heap: &!h Heap, s: &s Schema, node: int, pattern: &p [byte]) -> [heap] int {
+    if node < 0 || node >= node_count(s) {
+        return rule_node();
+    }
+    if node_at(s, node, 0) != kind_string() {
+        return rule_kind();
+    }
+    if node_at(s, node, 7) > 0 {
+        return rule_twice();
+    }
+    let (v, code) = compile_pattern(heap, vec.empty(heap, 8, 0), pattern, 0);
+    vec.drop(heap, v);
+    return code;
+}
+
+// The string node matches `pattern` (JSON Schema's `pattern`: an ECMA-262 regular expression,
+// unanchored), or is refused with the error `pattern`. Traps on a pattern `pattern_take` refuses:
+// the program's mistake, found when the schema is declared (at start-up), as a refused declaration
+// is in `cancho-web`. The JSON Schema for the node carries the pattern as it was given.
+pub fn add_pattern[&h, &p](heap: &!h Heap, s: Schema, node: int, pattern: &p [byte]) -> [heap] Schema {
+    var sc = s;
+    var take = 0;
+    borrow sc as &sr in {
+        if node < 0 || node >= node_count(sr) {
+            take = rule_node();
+        } else if node_at(sr, node, 0) != kind_string() {
+            take = rule_kind();
+        } else if node_at(sr, node, 7) > 0 {
+            take = rule_twice();
+        }
+    }
+    if take != 0 {
+        trap();
+    }
+    let Schema { nodes, fields, members, text, pats } = sc;
+    var t = text;
+    var at = 0;
+    borrow t as &tr in {
+        at = buffer.size(tr);
+    }
+    t = buffer.append(heap, t, pattern);
+    var pv = pats;
+    var place = 0;
+    borrow pv as &pr in {
+        place = vec.size(pr);
+    }
+    let (p2, code) = compile_pattern(heap, pv, pattern, at);
+    if code != 0 {
+        trap();
+    }
+    var n = nodes;
+    borrow mut n as &!w in {
+        vec.set(w, node * node_width() + 7, place + 1);
+    }
+    return Schema { nodes: n, fields: fields, members: members, text: t, pats: p2 };
+}
+
+// ---------------------------------------------------------------------
+// Matching
+// ---------------------------------------------------------------------
+
+// The pattern text of the program at `at` in `s.pats`.
+fn pattern_text[&s](s: &s Schema, at: int) -> [] &s [byte] {
+    let off = vec.get(s.pats, at);
+    let n = vec.get(s.pats, at + 1);
+    return buffer.bytes(s.text)[off..off + n];
+}
+
+// One step of the DFA at `at` from `state` on the code point `cp`.
+fn dfa_step[&s](s: &s Schema, at: int, state: int, cp: int) -> [] int {
+    let k = vec.get(s.pats, at + 2);
+    let cuts = at + 4;
+    // The last interval whose first code point is at most `cp` (the first is 0).
+    var lo = 0;
+    var hi = k - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if vec.get(s.pats, cuts + mid) <= cp {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return vec.get(s.pats, cuts + k + state * (k + 1) + 1 + lo);
+}
+
+fn dfa_flags[&s](s: &s Schema, at: int, state: int) -> [] int {
+    let k = vec.get(s.pats, at + 2);
+    return vec.get(s.pats, at + 4 + k + state * (k + 1));
+}
+
+// The code point of the JSON string text `raw` (between the quotes, escapes and all, already
+// checked by `std.json`) at `i`, and where the next one starts.
+fn json_point[&r](raw: &r [byte], i: int) -> [] (int, int) {
+    let c = int_of(raw[i]);
+    if c == 92 && i + 1 < len(raw) {
+        let e = int_of(raw[i + 1]);
+        if e == 117 {
+            let h = hex4(raw, i + 2);
+            if h >= 55296 && h <= 56319 {
+                let l = hex4(raw, i + 8);
+                if l >= 56320 && l <= 57343 {
+                    return (65536 + (h - 55296) * 1024 + (l - 56320), i + 12);
+                }
+            }
+            return (h, i + 6);
+        }
+        if e == 110 {
+            return (10, i + 2);
+        }
+        if e == 116 {
+            return (9, i + 2);
+        }
+        if e == 114 {
+            return (13, i + 2);
+        }
+        if e == 98 {
+            return (8, i + 2);
+        }
+        if e == 102 {
+            return (12, i + 2);
+        }
+        // `\"`, `\\` and `\/` are the character itself.
+        return (e, i + 2);
+    }
+    let (cp, width) = utf8_at(raw, i);
+    if cp < 0 {
+        return (c, i + 1);
+    }
+    return (cp, i + width);
+}
+
+// Whether the pattern at `at` matches somewhere in `raw`: a JSON string's text if `escaped`, else
+// well-formed UTF-8 (`check_text` has checked it).
+fn pattern_matches[&s, &r](s: &s Schema, at: int, raw: &r [byte], escaped: bool) -> [] bool {
+    var state = 0;
+    var done = dfa_flags(s, at, 0) & 1 == 1;
+    var i = 0;
+    while i < len(raw) && !done {
+        var cp = 0;
+        var next = 0;
+        if escaped {
+            let (a, b) = json_point(raw, i);
+            cp = a;
+            next = b;
+        } else {
+            let (a, b) = utf8_at(raw, i);
+            cp = a;
+            next = i + b;
+        }
+        state = dfa_step(s, at, state, cp);
+        done = dfa_flags(s, at, state) & 1 == 1;
+        i = next;
+    }
+    return done || dfa_flags(s, at, state) & 2 == 2;
+}

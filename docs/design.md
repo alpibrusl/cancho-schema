@@ -81,11 +81,11 @@ that does not exist):
 * **Strict JSON underneath** (`std.json` refuses what RFC 8259 refuses), so
   "valid" never means "valid after a lenient parse".
 
-**Not in v1, and why:** `pattern` (there is no regex in `std`, and building one
-to serve a schema is the wrong order); `oneOf`/`allOf`/`$ref` and recursion (a
+**Not in v1, and why:** `oneOf`/`allOf`/`$ref` and recursion (a
 schema that refers to itself needs ids and a cycle check -- real work with no
 asker yet); `format` (`email`, `date-time`: each is a small grammar, added when
-an endpoint needs one); `uniqueItems`; defaults.
+an endpoint needs one); `uniqueItems`; defaults. (`pattern` came later, with an
+engine of its own: §15.)
 
 ## 4. Errors
 
@@ -134,8 +134,9 @@ The standard this repository inherits from `cancho`:
 
 ## 7. Packaging
 
-A `cancho` package (`docs/package-system.md` in that repo): `src/schema.cho`
-published into a `.cancho-vcs` store with `vcs publish --std`, consumed by
+A `cancho` package (`docs/package-system.md` in that repo): the module's files
+(`src/*.cho`, joined into one by `scripts/publish.sh`, §15.5) published into a
+`.cancho-vcs` store with `vcs publish --std`, consumed by
 `vcs lock` + `vcs fetch` + `build --std`. It needs the compiler's bundled `std`
 and **nothing pins which `std`**: a store records no hash of the library it was
 published against (`package-system.md` §4.8). This repository will record the
@@ -364,3 +365,134 @@ leads) each fail a test. **Not extended:** `tests/differential.py`. It compares 
 `jsonschema` on JSON documents; text has no reference implementation there, and the rule that
 matters (an integer is digits) would be tested against the same rule written again in Python.
 The existing differential run (seeds 1-2, 250 cases each) and both examples' output are unchanged.
+
+## 15. `pattern` on a string node
+
+A string node can carry a `pattern`: JSON Schema 2020-12's keyword (and so OpenAPI 3.1's), an ECMA-262
+regular expression that the string must match *somewhere* -- it is not anchored unless it says `^` or `$`.
+
+```
+let (s1, code) = schema.new_string(heap, s, 1, 16);
+s = schema.add_pattern(heap, s1, code, "^[a-z][a-z0-9-]*$");
+```
+
+**No engine to reuse.** *Read:* the compiler's `std` has no regular expressions at the revision CI builds
+with (`ls std` at `f4ead824`: no module, and `grep -ril regex std` finds nothing), nor at `cb0d734b`
+(`cancho-web`'s) or the compiler's current `main`. So `src/pattern.cho` has the smallest engine the keyword
+needs, for a stated subset, and refuses the rest when the node is declared.
+
+### 15.1 The subset
+
+| Taken | |
+|---|---|
+| literals | any code point but `^ $ \ . * + ? ( ) [ ] { } \|`, and `\` before one of those or `/` |
+| `.` | any code point but the line terminators U+000A, U+000D, U+2028, U+2029 |
+| classes | `[...]`, `[^...]`, ranges `a-z`, a `-` first or last (or `\-`) is itself |
+| escapes | `\d \D \w \W \s \S` (ECMA-262's: `\d` and `\w` ASCII, `\s` its WhiteSpace and LineTerminator), `\n \t \r \f \v \0`, `\xHH`, `\uXXXX` (a surrogate pair of them is one code point); in a class also `\b` (U+0008) |
+| anchors | `^` the start of the text, `$` its end (no multiline mode: `$` is not before a final newline), anywhere in the pattern |
+| quantifiers | `* + ? {n} {n,} {n,m}`, greedy or lazy (`*?`: whether a text matches does not depend on it), `n` and `m` at most 1,000 |
+| groups | `( )`, `(?: )`, alternation `\|`, nested at most 32 deep |
+
+| Refused (`pattern_take` answers the code, `rule` its tag) | |
+|---|---|
+| `schema.pattern.backreference` | `\1`..`\9`, `\k<name>` |
+| `schema.pattern.lookaround` | `(?=`, `(?!`, `(?<=`, `(?<!` |
+| `schema.pattern.unsupported` | in ECMA-262 but not here: `\b`, `\B`, `\p{..}`, `\P{..}`, `\cX`, `\u{..}`, named groups and every other `(?`, an octal `\01`, a lone surrogate `\ud800`, `[]` and `[^]` (ECMA-262 reads them as nothing and everything; Python's `re` reads a `]` there as a literal, so a pattern two engines read differently is not taken) |
+| `schema.pattern.syntax` | not a regular expression of the subset: an unbalanced `(` or `)`, a `]` or `}` that closes nothing, a quantifier with nothing to repeat (`*a`, `a**`, `^*`), a `{` that is not a whole quantifier (`a{2`, `a{,3}`; ECMA-262's Annex B reads some of these as literals, its `u` mode does not), `{3,2}`, a range `z-a` or one with a class at an end (`[\d-z]`), an unknown escape (`\q`, `\-` outside a class), a short `\x`/`\u`, bytes that are not UTF-8 |
+| `schema.pattern.size` | more than 1,024 bytes, a count past 1,000, groups deeper than 32, or an automaton past the limits of §15.2 |
+| `schema.pattern.kind`, `schema.pattern.twice`, `schema.node` | the node is not a string, already has a pattern, or is not a node |
+
+*Choice:* the subset is what JSON Schema documents and OpenAPI generators write -- identifiers, codes,
+dates, `^[^\u0000]*$` -- and every refusal names its reason, so widening it later is a change with an
+asker. *Choice:* **code points, not UTF-16 units.** ECMA-262 without the `u` flag would read `😀` as two
+characters; with it, as one, which is how Python's `re` (and so `jsonschema`) and §12's lengths read it.
+
+### 15.2 Matching is bounded
+
+A pattern is compiled when it is declared, in three steps, and only the last is kept:
+
+1. **Parsed** into a tree, in slices sized from the pattern's length (no step of the parser reads a byte
+   twice, and it recurses once per group, at most 32 deep).
+2. **A Thompson NFA**, built from the end of each sequence; `{n,m}` is `n` copies and `m - n` optional ones.
+3. **A DFA by subset construction**, over *intervals* of code points: the code points are cut at both ends
+   of every range the pattern names (at most 256 intervals), so one column of the table serves every code
+   point of an interval. The search is unanchored by adding the start's closure at every step; a state
+   that holds the match accepts at once, one whose closure over `$` holds it accepts at the end, and `^`
+   holds only in the first state.
+
+**The bound.** Matching a text of `n` code points is `n` steps, each a binary search of the interval cuts
+(at most 8 probes for 256) and one table read: **time O(n log K), memory O(1), no allocation, no
+backtracking.** The validator stays heapless (§12). `^(a+)+$` and `(x+x+)+y` against 20,000 `a`s, the
+classic exponential cases for a backtracking engine, are a unit test.
+
+**Declaring is bounded too, by refusal.** At most 512 NFA states, 256 intervals, 256 DFA states (so at most
+65,536 successors stored) and 100,000 compiler steps (`(?:){1000}` makes no state, so states alone do not
+bound the work). Past any of them the pattern is `schema.pattern.size`: `x{600}` (states),
+`(a|b)*a(a|b){7}` (DFA states: the subset construction is exponential there, and the limit is where it
+stops), `(((?:){1000}){1000}){1000}` (steps). *Measured* with a program outside the repository that declares
+the patterns below with `pattern_take` and is timed whole (`time`, three runs): 14 patterns -- 12 realistic
+(an e-mail address with the RFC 5322 local part, a UUID, `^\d{4}-\d{2}-\d{2}$`, `^[a-z]{1,250}$`,
+`(a|b)*a(a|b){6}`, ...) and two refused by size -- in 6 ms together; four built to approach the limits (a
+class of 45 code points repeated 100 times then `(a|b)*a(a|b){5}`, an alternation of 46 branches, 120
+pairs of classes, and one refused by size) in 58 to 79 ms together.
+
+### 15.3 Errors, documents, declaring
+
+* **Error `pattern`**, "does not match the pattern" (code 13, `err_pattern()`), at the string's pointer,
+  after the others a string can have: length, choice, U+0000, pattern. A body gets all of them; `check_text`
+  the first, as §14 has it.
+* **The body's escapes are read as what they spell** (`\u00e9` is `é`, a surrogate pair is one code
+  point, `\"` `\\` `\/` are themselves), off the source text as §12 counts it.
+* **The document says the pattern as it was given.** A schema object has one `pattern`: with `forbid_nul`
+  as well, the declared one is `pattern` and the U+0000 rule goes in `"allOf":[{"pattern":"^[^\\u0000]*$"}]`;
+  a node with only `forbid_nul` is written as before.
+* **Refused when declared.** `add_pattern(heap, s, node, pattern)` traps on a pattern it does not take, as
+  `cancho-web` does on a refused declaration (`always_headers`, `error_form`): the program's mistake, found
+  at start-up. A program whose patterns come from its configuration asks `pattern_take(heap, &s, node,
+  pattern)` first: 0, or the code, which `rule(code)` names.
+
+### 15.4 Checked
+
+* **Unit tests** (`cancho test tests/schema_test.cho src/schema.cho src/pattern.cho --std`, 36 in all, 7 of
+  them §15's): unanchored search and anchors anywhere; classes, quantifiers, groups and empty loops; the
+  ECMA-262 meanings where engines differ (`\d` on `٣`, `\w` on `é`, `\s` on U+00A0 and U+3000 but not
+  U+200B, `.` on `\r` and U+2028, `$` before a final `\n`) and code points (`^.$` on `😀`); a body's
+  escapes; 58 refusals, each by its tag, and 7 patterns at the edges of the limits taken; linear time; the order
+  of errors; the document, with and without `forbid_nul`.
+* **The differential test** gives half of the plain string nodes a random pattern of the subset (literals,
+  `.`, classes, the six class escapes, groups, alternation, every quantifier, anchors at the ends and,
+  rarely, in the middle) and makes most of their texts from the pattern; the reference is `jsonschema`
+  with its `pattern` keyword run by Python's `re` with `re.ASCII`, which is where Python and ECMA-262
+  differ on `\d` and `\w` (the docstring lists it, with why `\s`, `.` and `$` need no bend: the alphabets
+  hold none of the characters where they differ). A pattern the library refuses is dropped before the run
+  (`pattern_take`). 24 seeds of 250 cases agree, with 952 patterns among them (2,010 of the 6,000 documents invalid), none refused
+  (`for s in $(seq 1 24); do python3 tests/differential.py --cases 250 --seed $s; done`).
+* **Outside the repository**, the same generator against Python's `re` directly, 3,200 patterns times 8
+  texts each, `check_text` against `re.search`: no disagreement.
+* **Mutants, 31, each caught** (by the unit tests; a script outside the repository applies each to a copy
+  and counts it caught when `cancho test` exits non-zero, else when the differential test does on seed 1 or
+  2): the pattern not consulted for a body, or for a text; the code's name; the pattern not written; no
+  `allOf` beside `forbid_nul`; the search anchored (the start not added at each step); no acceptance at the
+  end; `^` true after the first step; the interval search one off; `.` taking U+000D; `\s` without
+  U+00A0; `\w` without `_`; a negated class keeping its first low end; one optional copy too many; one
+  required copy too few; `\1` not a back-reference; lookaround called unsupported; a count past the cap
+  taken; one group level fewer; 1,025 bytes taken; a body's `\n` read as `n`; a body's surrogate pair one
+  off; a second pattern taken; a lazy `?` not read; `[]` taken; `\x` reading one digit; a pattern's
+  surrogate pair not combined; the DFA cap raised; `$` not followed in the closure; a range's high end not
+  cut; the compiler's steps not counted. Two first survived and were answered by tests (`\s` on U+00A0:
+  the test meant to use it held a plain space; the count cap: `(?:){1001}` is refused by it alone). A third
+  survivor was dead code -- a second check for a quantifier on a quantifier, which `parse_atom` already
+  refuses -- and was removed.
+
+### 15.5 Files
+
+`src/schema.cho` would pass 2,000 lines with the engine in it, so the module is two files: `src/schema.cho`
+(the builder, the validator, pointers, `problem+json`, JSON Schema) and `src/pattern.cho` (the engine, with
+`module schema;` and no imports of its own). *Measured:* the compiler takes a module written across files
+(`cancho test` with both files given). A store is published from one file, so `scripts/publish.sh` joins
+them (`src/schema.cho`, then the other without its `module` line) and publishes that, as `cancho-web`'s
+`scripts/publish.sh` does for its three; `scripts/publish.sh --check` is CI's step. **What consumers
+change:** a command that names `src/schema.cho` names both files (`src/*.cho`); one that builds from the
+store (`vcs lock`, `vcs fetch`) changes nothing but its lock, which every change to the source changes
+anyway (README, "Using it in another project"). `cancho-web` names no file of this repository: it locks
+and fetches the store (`scripts/build.sh`, `scripts/publish.sh`, `deps/schema.lock`).

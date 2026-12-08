@@ -757,3 +757,360 @@ fn test_a_node_says_which_scalar_it_is[&h](heap: &!h Heap) -> [heap] int {
     schema.drop(heap, s);
     return 0;
 }
+
+// ---------------------------------------------------------------------
+// `pattern` (`docs/design.md` §15)
+// ---------------------------------------------------------------------
+
+// Whether `text` (not JSON: `check_text`'s) matches `pattern`.
+fn matches[&h, &p, &t](heap: &!h Heap, pattern: &p [byte], text: &t [byte]) -> [heap] bool {
+    var s = schema.empty(heap);
+    let (s1, n) = schema.new_string(heap, s, 0, schema.int_max());
+    s = schema.add_pattern(heap, s1, n, pattern);
+    var code = 0;
+    borrow s as &sr in {
+        code = schema.check_text(sr, n, text);
+    }
+    schema.drop(heap, s);
+    return code == 0;
+}
+
+// The rule tag `pattern_take` answers for `pattern` on a string node ("" for none).
+fn tag_of[&h, &p](heap: &!h Heap, pattern: &p [byte]) -> [heap] &static [byte] {
+    var s = schema.empty(heap);
+    let (s1, n) = schema.new_string(heap, s, 0, schema.int_max());
+    s = s1;
+    var code = 0;
+    borrow s as &sr in {
+        code = schema.pattern_take(heap, sr, n, pattern);
+    }
+    schema.drop(heap, s);
+    return schema.rule(code);
+}
+
+fn refused_as[&h, &p, &w](heap: &!h Heap, pattern: &p [byte], want: &w [byte]) -> [heap] int {
+    test.assert(bytes.equal(tag_of(heap, pattern), want));
+    return 0;
+}
+
+fn pattern_problem() -> [] &static [byte] {
+    return "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":1,\"errors\":[{\"pointer\":\"/code\",\"code\":\"pattern\",\"detail\":\"does not match the pattern\"}]}";
+}
+
+// Unanchored, as JSON Schema's `pattern` is: a match anywhere will do, unless `^` and `$` say where.
+fn test_a_pattern_matches_anywhere_unless_anchored[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, code) = schema.new_string(heap, s, 0, schema.int_max());
+    s = schema.add_pattern(heap, s1, code, "[0-9]");
+    let (s2, obj) = schema.new_object(heap, s, true);
+    s = schema.add_field(heap, s2, obj, "code", code, true);
+    borrow s as &sr in {
+        says(heap, sr, obj, "{\"code\":\"ab1\"}", 4, "ok");
+        says(heap, sr, obj, "{\"code\":\"7\"}", 4, "ok");
+        says(heap, sr, obj, "{\"code\":\"abc\"}", 4, pattern_problem());
+        says(heap, sr, obj, "{\"code\":\"\"}", 4, pattern_problem());
+        // A value that is not a string is a `type` error, and only that.
+        says(heap, sr, obj, "{\"code\":1}", 4, "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":1,\"errors\":[{\"pointer\":\"/code\",\"code\":\"type\",\"detail\":\"has the wrong type\"}]}");
+    }
+    schema.drop(heap, s);
+    test.assert(matches(heap, "^ab", "abc"));
+    test.assert(!matches(heap, "^ab", "cab"));
+    test.assert(matches(heap, "bc$", "abc"));
+    test.assert(!matches(heap, "bc$", "bca"));
+    test.assert(matches(heap, "^abc$", "abc"));
+    test.assert(!matches(heap, "^abc$", "abcabc"));
+    test.assert(matches(heap, "", ""));
+    test.assert(matches(heap, "", "anything"));
+    test.assert(matches(heap, "^$", ""));
+    test.assert(!matches(heap, "^$", "a"));
+    // `^` and `$` hold anywhere they are written, not only at the ends of the pattern.
+    test.assert(matches(heap, "x|^a", "ab"));
+    test.assert(!matches(heap, "x|^a", "ba"));
+    test.assert(matches(heap, "(a$|b)", "ca"));
+    test.assert(!matches(heap, "(a$|^b)", "cbc"));
+    test.assert(!matches(heap, "a^b", "a^b"));
+    return 0;
+}
+
+fn test_a_pattern_has_classes_quantifiers_groups_and_alternation[&h](heap: &!h Heap) -> [heap] int {
+    test.assert(matches(heap, "^[a-c]+$", "abcba"));
+    test.assert(!matches(heap, "^[a-c]+$", "abd"));
+    test.assert(matches(heap, "^[^a-c]+$", "xyz"));
+    test.assert(!matches(heap, "^[^a-c]+$", "xaz"));
+    // A `-` first or last in a class is itself; `\-` is too.
+    test.assert(matches(heap, "^[-a]+$", "a-a"));
+    test.assert(matches(heap, "^[a-]+$", "-a"));
+    test.assert(matches(heap, "^[a\\-z]+$", "-az"));
+    test.assert(!matches(heap, "^[a\\-z]+$", "b"));
+    test.assert(matches(heap, "^[\\d-]+$", "1-2"));
+    test.assert(matches(heap, "^[\\]\\\\]+$", "]\\"));
+    // Quantifiers, greedy and lazy: a set of texts either way.
+    test.assert(!matches(heap, "^a{2,3}$", "a"));
+    test.assert(matches(heap, "^a{2,3}$", "aa"));
+    test.assert(matches(heap, "^a{2,3}$", "aaa"));
+    test.assert(!matches(heap, "^a{2,3}$", "aaaa"));
+    test.assert(matches(heap, "^a{2}$", "aa"));
+    test.assert(!matches(heap, "^a{2}$", "aaa"));
+    test.assert(matches(heap, "^a{2,}$", "aaaaaaa"));
+    test.assert(!matches(heap, "^a{2,}$", "a"));
+    test.assert(matches(heap, "^x{0}$", ""));
+    test.assert(matches(heap, "^a*?b+?c??$", "aabbb"));
+    test.assert(matches(heap, "^a{1,2}?$", "aa"));
+    test.assert(matches(heap, "^(ab|c){2}$", "abc"));
+    test.assert(matches(heap, "^(?:ab|c){2}$", "cc"));
+    test.assert(!matches(heap, "^(ab|c){2}$", "abcc"));
+    test.assert(matches(heap, "^(a|)+$", ""));
+    // A loop around something that can match nothing ends.
+    test.assert(matches(heap, "^(a*)*$", "aaa"));
+    test.assert(!matches(heap, "^(a*)*$", "aab"));
+    test.assert(matches(heap, "^(a*|b)*c$", "abbac"));
+    // Escaped syntax characters are themselves.
+    test.assert(matches(heap, "^\\(\\)\\[\\]\\{\\}\\.\\*\\+\\?\\|\\^\\$\\\\\\/$", "()[]{}.*+?|^$\\/"));
+    test.assert(!matches(heap, "^a\\.b$", "axb"));
+    test.assert(matches(heap, "^a.b$", "axb"));
+    test.assert(matches(heap, "^\\x41\\u0042$", "AB"));
+    var s = schema.empty(heap);
+    let (s1, a) = schema.new_string(heap, s, 0, schema.int_max());
+    s = schema.add_pattern(heap, s1, a, "^\\t\\n\\r\\f$");
+    let (s2, b) = schema.new_string(heap, s, 0, schema.int_max());
+    s = schema.add_pattern(heap, s2, b, "^\\v\\0$");
+    borrow s as &sr in {
+        test.assert_eq(judged(heap, sr, a, 9, 10, 13, 12, 4), 0);
+        test.assert_eq(judged(heap, sr, a, 9, 10, 13, 13, 4), schema.err_pattern());
+        test.assert_eq(judged(heap, sr, b, 11, 0, 0, 0, 2), 0);
+        test.assert_eq(judged(heap, sr, b, 11, 48, 0, 0, 2), schema.err_pattern());
+    }
+    schema.drop(heap, s);
+    return 0;
+}
+
+// ECMA-262's meaning where engines differ: `\d` and `\w` are ASCII, `\s` is Unicode white space,
+// `.` stops at every line terminator, `$` is the end of the text and not before a last newline. And
+// code points, not UTF-16 units: an astral character is one, whichever way the body spells it.
+fn test_a_pattern_means_what_ecma_262_says[&h](heap: &!h Heap) -> [heap] int {
+    test.assert(matches(heap, "^\\d+$", "0123456789"));
+    test.assert(!matches(heap, "^\\d$", "٣"));
+    test.assert(matches(heap, "^\\w+$", "aZ_09"));
+    test.assert(!matches(heap, "^\\w$", "é"));
+    test.assert(matches(heap, "^\\W$", "é"));
+    test.assert(matches(heap, "^\\s$", " "));
+    test.assert(matches(heap, "^\\s$", " "));
+    test.assert(matches(heap, "^\\s$", "　"));
+    test.assert(!matches(heap, "^\\s$", "​"));
+    test.assert(matches(heap, "^\\s$", " "));
+    test.assert(!matches(heap, "^\\S$", " "));
+    test.assert(matches(heap, "^\\S$", "x"));
+    test.assert(!matches(heap, "^abc$", "abc\n"));
+    test.assert(!matches(heap, "^.$", "\n"));
+    test.assert(!matches(heap, "^.$", "\r"));
+    test.assert(!matches(heap, "^.$", " "));
+    test.assert(matches(heap, "^.$", "😀"));
+    test.assert(matches(heap, "^.$", "日"));
+    test.assert(matches(heap, "^[😀-😂]$", "😁"));
+    test.assert(matches(heap, "^\\ud83d\\ude00$", "😀"));
+    var s = schema.empty(heap);
+    let (s1, code) = schema.new_string(heap, s, 0, schema.int_max());
+    s = schema.add_pattern(heap, s1, code, "^.é\\s\"\\\\/$");
+    let (s2, obj) = schema.new_object(heap, s, true);
+    s = schema.add_field(heap, s2, obj, "code", code, true);
+    borrow s as &sr in {
+        // The body's escapes are read as what they spell: a surrogate pair is one code point,
+        // `é` is `é`, `﻿` is white space, and `\"`, `\\` and `\/` are themselves.
+        says(heap, sr, obj, "{\"code\":\"😀é \\\"\\\\/\"}", 4, "ok");
+        says(heap, sr, obj, "{\"code\":\"\\ud83d\\ude00\\u00e9\\ufeff\\\"\\\\\\/\"}", 4, "ok");
+        says(heap, sr, obj, "{\"code\":\"a\\u00e9\\u0020\\u0022\\u005c\\u002f\"}", 4, "ok");
+        says(heap, sr, obj, "{\"code\":\"ab \\\"\\\\/\"}", 4, pattern_problem());
+        says(heap, sr, obj, "{\"code\":\"\\n\\u00e9 \\\"\\\\/\"}", 4, pattern_problem());
+        says(heap, sr, obj, "{\"code\":\"a\\u00e9\\t\\\"\\\\/\\n\"}", 4, pattern_problem());
+    }
+    schema.drop(heap, s);
+    // An astral character, and a line break, however the body spells them.
+    var t = schema.empty(heap);
+    let (t1, code2) = schema.new_string(heap, t, 0, schema.int_max());
+    t = schema.add_pattern(heap, t1, code2, "^😀\\n$");
+    let (t2, obj2) = schema.new_object(heap, t, true);
+    t = schema.add_field(heap, t2, obj2, "code", code2, true);
+    borrow t as &tr in {
+        says(heap, tr, obj2, "{\"code\":\"😀\\n\"}", 4, "ok");
+        says(heap, tr, obj2, "{\"code\":\"\\ud83d\\ude00\\u000a\"}", 4, "ok");
+        says(heap, tr, obj2, "{\"code\":\"\\ud83d\\ude01\\n\"}", 4, pattern_problem());
+        says(heap, tr, obj2, "{\"code\":\"\\ud83d\\ude00n\"}", 4, pattern_problem());
+    }
+    schema.drop(heap, t);
+    return 0;
+}
+
+// Every refusal has its rule tag; nothing outside the subset is taken.
+fn test_what_pattern_take_refuses_by_rule[&h](heap: &!h Heap) -> [heap] int {
+    refused_as(heap, "^[a-z]+(-[a-z]+)*$", "");
+    let syntax = "schema.pattern.syntax";
+    refused_as(heap, "(", syntax);
+    refused_as(heap, "(a", syntax);
+    refused_as(heap, ")", syntax);
+    refused_as(heap, "a)", syntax);
+    refused_as(heap, "*a", syntax);
+    refused_as(heap, "a**", syntax);
+    refused_as(heap, "a+*", syntax);
+    refused_as(heap, "a{2}{3}", syntax);
+    refused_as(heap, "^*", syntax);
+    refused_as(heap, "[a", syntax);
+    refused_as(heap, "[z-a]", syntax);
+    refused_as(heap, "[\\d-z]", syntax);
+    refused_as(heap, "a{2", syntax);
+    refused_as(heap, "a{,3}", syntax);
+    refused_as(heap, "a{3,2}", syntax);
+    refused_as(heap, "a{x}", syntax);
+    refused_as(heap, "]", syntax);
+    refused_as(heap, "}", syntax);
+    refused_as(heap, "\\", syntax);
+    refused_as(heap, "\\q", syntax);
+    refused_as(heap, "\\-", syntax);
+    refused_as(heap, "\\x4", syntax);
+    refused_as(heap, "\\u12", syntax);
+    let back = "schema.pattern.backreference";
+    refused_as(heap, "(a)\\1", back);
+    refused_as(heap, "(?<n>a)\\k<n>", "schema.pattern.unsupported");
+    refused_as(heap, "\\k<n>", back);
+    refused_as(heap, "[\\1]", back);
+    let look = "schema.pattern.lookaround";
+    refused_as(heap, "(?=a)", look);
+    refused_as(heap, "(?!a)", look);
+    refused_as(heap, "(?<=a)b", look);
+    refused_as(heap, "(?<!a)b", look);
+    let un = "schema.pattern.unsupported";
+    refused_as(heap, "\\bword\\b", un);
+    refused_as(heap, "\\B", un);
+    refused_as(heap, "\\p{L}", un);
+    refused_as(heap, "\\P{L}", un);
+    refused_as(heap, "\\cA", un);
+    refused_as(heap, "\\u{41}", un);
+    refused_as(heap, "(?i)a", un);
+    refused_as(heap, "\\01", un);
+    refused_as(heap, "[]", un);
+    refused_as(heap, "[^]", un);
+    refused_as(heap, "\\ud800", un);
+    refused_as(heap, "\\udc00", un);
+    refused_as(heap, "é\\ud83dx", un);
+    let size = "schema.pattern.size";
+    refused_as(heap, "a{1001}", size);
+    // A repetition of nothing makes no state, so the cap on the count and the cap on the work hold it.
+    refused_as(heap, "(?:){1001}", size);
+    refused_as(heap, "(?:){1000}", "");
+    refused_as(heap, "(((?:){1000}){1000}){1000}", size);
+    refused_as(heap, "(((a*)*)*)*", "");
+    refused_as(heap, "a{99999999999999999999999}", size);
+    refused_as(heap, "x{600}", size);
+    refused_as(heap, "(a{100}){100}", size);
+    refused_as(heap, "(((a{1000}){1000}){1000}){1000}", size);
+    refused_as(heap, "(a|b)*a(a|b){7}", size);
+    refused_as(heap, "(((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))", size);
+    refused_as(heap, "((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))", "");
+    refused_as(heap, "(a|b)*a(a|b){6}", "");
+    refused_as(heap, "^[a-z]{1,250}$", "");
+    // 1,024 bytes are taken and 1,025 are not: `[aaa...a]`, one class, so the size is the text's.
+    var long = buffer.append(heap, buffer.empty(heap, 1100), "[");
+    var i = 0;
+    while i < 1022 {
+        long = buffer.push(heap, long, byte_of(97));
+        i = i + 1;
+    }
+    long = buffer.append(heap, long, "]");
+    borrow long as &lb in {
+        refused_as(heap, buffer.bytes(lb), "");
+    }
+    long = buffer.append(heap, long, "?");
+    borrow long as &lb in {
+        refused_as(heap, buffer.bytes(lb), size);
+    }
+    buffer.drop(heap, long);
+    // Not a string node, not a node at all, or a second pattern.
+    var s = schema.empty(heap);
+    let (s1, n) = schema.new_int(heap, s, 0, 9);
+    let (s2, str) = schema.new_string(heap, s1, 0, 9);
+    s = schema.add_pattern(heap, s2, str, "a");
+    borrow s as &sr in {
+        test.assert(bytes.equal(schema.rule(schema.pattern_take(heap, sr, n, "a")), "schema.pattern.kind"));
+        test.assert(bytes.equal(schema.rule(schema.pattern_take(heap, sr, str, "b")), "schema.pattern.twice"));
+        test.assert(bytes.equal(schema.rule(schema.pattern_take(heap, sr, 2, "a")), "schema.node"));
+        test.assert(bytes.equal(schema.rule(schema.pattern_take(heap, sr, 0 - 1, "a")), "schema.node"));
+    }
+    schema.drop(heap, s);
+    test.assert(bytes.equal(schema.rule(0), ""));
+    return 0;
+}
+
+// No backtracking: the patterns that take a backtracking engine exponential time take one step per
+// code point here.
+fn test_a_pattern_is_matched_in_linear_time[&h](heap: &!h Heap) -> [heap] int {
+    var text = buffer.empty(heap, 20010);
+    var i = 0;
+    while i < 20000 {
+        text = buffer.push(heap, text, byte_of(97));
+        i = i + 1;
+    }
+    borrow text as &tb in {
+        test.assert(matches(heap, "^(a+)+$", buffer.bytes(tb)));
+        test.assert(matches(heap, "^(a|aa)*$", buffer.bytes(tb)));
+    }
+    text = buffer.push(heap, text, byte_of(33));
+    borrow text as &tb in {
+        test.assert(!matches(heap, "^(a+)+$", buffer.bytes(tb)));
+        test.assert(!matches(heap, "^(a|aa)*b", buffer.bytes(tb)));
+        test.assert(!matches(heap, "(x+x+)+y", buffer.bytes(tb)));
+    }
+    buffer.drop(heap, text);
+    return 0;
+}
+
+// The order of a string's errors: length, choice, U+0000, then the pattern; all of them for a body,
+// the first for a text.
+fn test_a_pattern_error_comes_after_the_others[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, code) = schema.new_string(heap, s, 0, 3);
+    s = schema.add_pattern(heap, s1, code, "^[a-z]*$");
+    s = schema.forbid_nul(s, code);
+    let (s2, obj) = schema.new_object(heap, s, true);
+    s = schema.add_field(heap, s2, obj, "code", code, true);
+    borrow s as &sr in {
+        says(heap, sr, obj, "{\"code\":\"ab\"}", 4, "ok");
+        says(heap, sr, obj, "{\"code\":\"A\\u0000xyz\"}", 4, "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":3,\"errors\":[{\"pointer\":\"/code\",\"code\":\"max_length\",\"detail\":\"is too long\"},{\"pointer\":\"/code\",\"code\":\"nul\",\"detail\":\"must not contain U+0000\"},{\"pointer\":\"/code\",\"code\":\"pattern\",\"detail\":\"does not match the pattern\"}]}");
+        test.assert_eq(schema.check_text(sr, code, "abc"), 0);
+        test.assert_eq(schema.check_text(sr, code, "Abcd"), schema.err_max_length());
+        test.assert_eq(judged(heap, sr, code, 65, 0, 0, 0, 2), schema.err_nul());
+        test.assert_eq(schema.check_text(sr, code, "A"), schema.err_pattern());
+        test.assert_eq(schema.check_text(sr, code, "é"), schema.err_pattern());
+    }
+    schema.drop(heap, s);
+    var t = schema.empty(heap);
+    let (t1, role) = schema.new_string(heap, t, 0, schema.int_max());
+    t = schema.add_choice(heap, t1, role, "Admin");
+    t = schema.add_choice(heap, t, role, "user");
+    t = schema.add_pattern(heap, t, role, "^[a-z]+$");
+    borrow t as &tr in {
+        test.assert_eq(schema.check_text(tr, role, "user"), 0);
+        test.assert_eq(schema.check_text(tr, role, "Admin"), schema.err_pattern());
+        test.assert_eq(schema.check_text(tr, role, "root"), schema.err_choice());
+    }
+    schema.drop(heap, t);
+    return 0;
+}
+
+// The document says the pattern as it was given; with `forbid_nul` as well, that rule moves to an
+// `allOf`, because a schema object has one `pattern`.
+fn test_json_schema_writes_the_pattern[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, a) = schema.new_string(heap, s, 1, 8);
+    s = schema.add_pattern(heap, s1, a, "^[a-z]+\\d?\"$");
+    let (s2, b) = schema.new_string(heap, s, 0, schema.int_max());
+    s = schema.add_pattern(heap, s2, b, "x|y");
+    s = schema.forbid_nul(s, b);
+    s = schema.add_choice(heap, s, b, "x");
+    s = schema.make_nullable(s, b);
+    borrow s as &sr in {
+        schema_text(heap, sr, a, "{\"type\":\"string\",\"minLength\":1,\"maxLength\":8,\"pattern\":\"^[a-z]+\\\\d?\\\"$\"}");
+        schema_text(heap, sr, b, "{\"type\":[\"string\",\"null\"],\"pattern\":\"x|y\",\"enum\":[\"x\",null],\"allOf\":[{\"pattern\":\"^[^\\\\u0000]*$\"}]}");
+        test.assert_eq(schema.check_text(sr, b, "y"), schema.err_choice());
+    }
+    schema.drop(heap, s);
+    return 0;
+}

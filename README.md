@@ -20,10 +20,11 @@ assumed).
 
 ## Status
 
-Built: the builder, the validator, JSON-pointer error locations, `problem+json` and JSON Schema generation, all in
-[`src/schema.cho`](src/schema.cho), tested against an independent validator ([below](#tests)).
+Built: the builder, the validator, JSON-pointer error locations, `problem+json` and JSON Schema generation in
+[`src/schema.cho`](src/schema.cho), and `pattern` (a bounded regular-expression engine for a stated subset of ECMA-262) in
+[`src/pattern.cho`](src/pattern.cho), tested against an independent validator ([below](#tests)).
 [`docs/design.md`](docs/design.md) says what was decided and marks every claim as measured or not; sections 9 to 13 are what
-building against real services found.
+building against real services found, section 15 is `pattern`.
 
 Not built: see [Limitations](#limitations).
 
@@ -50,7 +51,7 @@ export PATH=$PWD/../cancho/target/release:$PATH         # now `cancho` works
 ([`examples/quickstart.cho`](examples/quickstart.cho), 64 lines, 30 of them the `check` helper):
 
 ```
-$ cancho run --std examples/quickstart.cho src/schema.cho
+$ cancho run --std examples/quickstart.cho src/*.cho
 ok
 {"type":"about:blank","title":"Unprocessable Content","status":422,"count":3,"errors":[{"pointer":"/name","code":"required","detail":"is required"},{"pointer":"/age","code":"maximum","detail":"is above the maximum"},{"pointer":"/admin","code":"unknown","detail":"is not a known field"}]}
 ```
@@ -67,7 +68,7 @@ s = schema.add_field(h, s3, user, "name", name, true);    // required
 s = schema.add_field(h, s, user, "age", age, false);      // optional
 ```
 
-**3. Use it in your own project** -- no copy of `schema.cho`: lock the names you call, fetch them
+**3. Use it in your own project** -- no copy of the sources: lock the names you call, fetch them
 (`fetch` refuses a store that no longer matches the lock), build. Here with the example as the
 "app":
 
@@ -80,7 +81,7 @@ cancho vcs fetch --lock schema.lock --store $STORE -o deps/
 cancho build --std app.cho deps/*.cho -o app && ./app         # the same two lines of output
 ```
 
-**4. Take the full tour:** `cancho run --std examples/validate.cho src/schema.cho` adds a string
+**4. Take the full tour:** `cancho run --std examples/validate.cho src/*.cho` adds a string
 enum, an array, a nested JSON Pointer, malformed JSON, and prints the schema as JSON Schema
 2020-12. Its output is below and CI checks it (`examples/validate.out`).
 
@@ -167,6 +168,8 @@ exercised in [`tests/schema_test.cho`](tests/schema_test.cho).
 | `add_choice(heap, s, node, value)` | restrict a string node to a set of values (`enum`; returns the schema) |
 | `make_nullable(s, node)` | the node may also be `null` (returns the schema) |
 | `forbid_nul(s, node)` | the string node refuses U+0000 (`\u0000`), and its JSON Schema says `"pattern":"^[^\\u0000]*$"` (returns the schema); for a store whose text cannot hold it |
+| `add_pattern(heap, s, node, pattern)` | the string node matches `pattern`, JSON Schema's `pattern`: unanchored, ECMA-262, for the subset in `docs/design.md` §15 (returns the schema). Traps on a pattern it does not take |
+| `pattern_take(heap, &s, node, pattern)` / `rule(code)` | 0 if `add_pattern` would take it, else the refusal's code / that code's rule tag (`schema.pattern.syntax`, `.backreference`, `.lookaround`, `.unsupported`, `.size`, `.kind`, `.twice`, `schema.node`) |
 
 | Validate and report | |
 |---|---|
@@ -179,13 +182,14 @@ exercised in [`tests/schema_test.cho`](tests/schema_test.cho).
 | `problem(heap, &s, body, tape, errs, status, title)` | the whole RFC 9457 body |
 | `json_schema(heap, &s, root)` | the schema node as a JSON Schema 2020-12 document |
 | `to_int(body, tape, at)` | the value of an integer slot (`150` and `150.0` alike), after `validate` said 0 |
-| `check_text(&s, node, text)` | judge a parameter that is text, not JSON (a path segment, a query value, a header) against a scalar node: 0, or the first error code. Integer (decimal digits only, no `5.0`), bool (`true`/`false`), string (well-formed UTF-8, code points, `add_choice`, `forbid_nul`); `text` must already be percent-decoded |
+| `check_text(&s, node, text)` | judge a parameter that is text, not JSON (a path segment, a query value, a header) against a scalar node: 0, or the first error code. Integer (decimal digits only, no `5.0`), bool (`true`/`false`), string (well-formed UTF-8, code points, `add_choice`, `forbid_nul`, `add_pattern`); `text` must already be percent-decoded |
 | `int_of_text(text)` / `bool_of_text(text)` | the value, after `check_text` said 0 |
 | `is_int(&s, node)` / `is_bool(&s, node)` / `is_string(&s, node)` | which scalar a node is (none of them for `any`, `number`, an array or an object) |
 
 Error codes: `type`, `required`, `unknown`, `minimum`, `maximum`, `min_length`,
 `max_length`, `choice`, `min_items`, `max_items`, `range` (an integer that does not fit
-in 64 bits -- an error, not a wrap), `nul` (U+0000 in a string that forbids it).
+in 64 bits -- an error, not a wrap), `nul` (U+0000 in a string that forbids it), `pattern`
+(a string its pattern does not match).
 
 ## Behaviour (so you do not have to guess)
 
@@ -196,6 +200,9 @@ in 64 bits -- an error, not a wrap), `nul` (U+0000 in a string that forbids it).
   service exposed -- `docs/design.md` §11.)
 * **String length is in code points**, counted from the source text (an escaped
   `😀` is one, as is the 4-byte `😀`).
+* **A pattern matches anywhere** unless it says `^` or `$`, on code points, with ECMA-262's
+  `\d`, `\w`, `\s` and `.`; it is compiled to a DFA when declared, so matching is linear in the
+  text and never backtracks. Back-references, lookaround and `\b` are refused when declared.
 * **Every error is reported**, not the first -- up to the room you gave `errs`; the count
   is always exact.
 * **Strict objects refuse unknown keys**, at the key's own pointer.
@@ -205,15 +212,15 @@ in 64 bits -- an error, not a wrap), `nul` (U+0000 in a string that forbids it).
 
 Step 3 of the [quick start](#quick-start) is the whole consumer path. Lock the *names you
 call*; the closure they need comes with them. [`cancho-web`](https://github.com/alpibrusl/cancho-web)'s
-`deps/schema.lock` is a larger real one. Publishing a change is `rm -rf .cancho-vcs && cancho vcs
-publish --std --store .cancho-vcs src/schema.cho` (a store refuses a changed body, so it is
-regenerated), followed by re-locking every consumer -- the signatures do not change for a
-comment, but every source hash does.
+`deps/schema.lock` is a larger real one. Publishing a change is `scripts/publish.sh`: the module is
+two files and a store is published from one, so the script joins them and publishes that (a store
+refuses a changed body, so it is regenerated); then every consumer re-locks -- the signatures do
+not change for a comment, but every source hash does.
 
 ## Tests
 
 ```
-cancho test tests/schema_test.cho src/schema.cho --std          # 29 unit tests
+cancho test tests/schema_test.cho src/*.cho --std               # 36 unit tests
 python3 tests/differential.py --cases 250 --seed 1             # vs the jsonschema package
 ```
 
@@ -221,23 +228,28 @@ python3 tests/differential.py --cases 250 --seed 1             # vs the jsonsche
 
 The differential test generates random (schema, document) pairs, builds each schema both as
 JSON Schema and as a cancho program, and compares the *set of (pointer, code)* the two
-report. 250 cases on each of 24 seeds agree. The same test also checks the generated JSON
+report. 250 cases on each of 24 seeds agree. Half of the plain string nodes carry a random pattern
+of the subset, judged by Python's `re`. The same test also checks the generated JSON
 Schema: it must equal the schema the generator meant, and must give the reference the same
 verdicts the library's own validator gave. Both suites are mutation-checked: a deliberate
 off-by-one in a bound, in the escaping of `~`, in the unknown-key check, or in the item
-counts fails them. CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds the
-pinned compiler and runs the unit tests, four differential seeds and both examples.
+counts fails them (and 31 mutants of `pattern`, `docs/design.md` §15.4). CI
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds the pinned compiler, checks the
+committed store is what the sources publish, and runs the unit tests, four differential seeds and
+both examples.
 
 ## Documentation
 
 - [`docs/design.md`](docs/design.md): why the schema is data and not types, the validation rules, the error format, how it is
   tested, and what building each slice found (sections 9 to 13: a real service exposed the whole-float, string-length and U+0000
-  defects).
+  defects; section 15: `pattern`, its subset and its bound).
 
 ## Layout
 
 ```
-src/schema.cho          the whole library: builder, validator, JSON Pointer, problem+json, JSON Schema
+src/schema.cho          builder, validator, JSON Pointer, problem+json, JSON Schema
+src/pattern.cho         `pattern`: the regular-expression subset, compiled to a DFA (the same module)
+scripts/publish.sh      the store: the module's files joined and published (`--check`: CI's)
 tests/schema_test.cho   unit tests (cancho)
 tests/differential.py  random (schema, document) pairs against the jsonschema package
 examples/              quickstart.cho and validate.cho, with their recorded output

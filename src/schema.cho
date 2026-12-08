@@ -109,20 +109,23 @@ pub res struct Schema {
     nodes: vec.Vec[int],
     fields: vec.Vec[int],
     members: vec.Vec[int],
-    // Every field name and enum member, back to back.
+    // Every field name, enum member and pattern, back to back.
     text: buffer.Buffer,
+    // The compiled patterns (`src/pattern.cho`): a string node with one holds its place here, plus 1.
+    pats: vec.Vec[int],
 }
 
 pub fn empty[&h](heap: &!h Heap) -> [heap] Schema {
-    return Schema { nodes: vec.empty(heap, 64, 0), fields: vec.empty(heap, 32, 0), members: vec.empty(heap, 8, 0), text: buffer.empty(heap, 256) };
+    return Schema { nodes: vec.empty(heap, 64, 0), fields: vec.empty(heap, 32, 0), members: vec.empty(heap, 8, 0), text: buffer.empty(heap, 256), pats: vec.empty(heap, 8, 0) };
 }
 
 pub fn drop[&h](heap: &!h Heap, s: Schema) -> [heap] int {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats } = s;
     let n = vec.drop(heap, nodes) / node_width();
     vec.drop(heap, fields);
     vec.drop(heap, members);
     buffer.drop(heap, text);
+    vec.drop(heap, pats);
     return n;
 }
 
@@ -142,7 +145,7 @@ pub fn slot_count[&s](s: &s Schema) -> [] int {
 // ---------------------------------------------------------------------
 
 fn push_node[&h](heap: &!h Heap, s: Schema, kind: int, a: int, b: int, c: int, d: int, e: int) -> [heap] (Schema, int) {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats } = s;
     var v = nodes;
     var id = 0;
     borrow v as &vr in {
@@ -156,7 +159,7 @@ fn push_node[&h](heap: &!h Heap, s: Schema, kind: int, a: int, b: int, c: int, d
     v = vec.push(heap, v, d);
     v = vec.push(heap, v, e);
     v = vec.push(heap, v, 0);
-    return (Schema { nodes: v, fields: fields, members: members, text: text }, id);
+    return (Schema { nodes: v, fields: fields, members: members, text: text, pats: pats }, id);
 }
 
 // Any value at all, `null` included.
@@ -193,12 +196,12 @@ pub fn new_string[&h](heap: &!h Heap, s: Schema, min: int, max: int) -> [heap] (
 // says so, instead of a request the document accepts failing later: the JSON Schema generated for
 // the node carries `"pattern":"^[^\u0000]*$"`. Nothing else changes about the node.
 pub fn forbid_nul(s: Schema, node: int) -> [] Schema {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats } = s;
     var v = nodes;
     borrow mut v as &!w in {
         vec.set(w, node * node_width() + 6, 1);
     }
-    return Schema { nodes: v, fields: fields, members: members, text: text };
+    return Schema { nodes: v, fields: fields, members: members, text: text, pats: pats };
 }
 
 // An array of `min..=max` elements, each matching `item`.
@@ -217,18 +220,18 @@ pub fn new_object[&h](heap: &!h Heap, s: Schema, strict: bool) -> [heap] (Schema
 
 // The node may also be `null`.
 pub fn make_nullable(s: Schema, node: int) -> [] Schema {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats } = s;
     var v = nodes;
     borrow mut v as &!w in {
         vec.set(w, node * node_width() + 1, 1);
     }
-    return Schema { nodes: v, fields: fields, members: members, text: text };
+    return Schema { nodes: v, fields: fields, members: members, text: text, pats: pats };
 }
 
 // Add `value` to the values the string node `node` may take. A string with no
 // member may be anything; with some, only those.
 pub fn add_choice[&h, &v](heap: &!h Heap, s: Schema, node: int, value: &v [byte]) -> [heap] Schema {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats } = s;
     var t = text;
     var at = 0;
     borrow t as &tr in {
@@ -263,14 +266,14 @@ pub fn add_choice[&h, &v](heap: &!h Heap, s: Schema, node: int, value: &v [byte]
         }
         vec.set(w, base + 5, id);
     }
-    return Schema { nodes: n2, fields: fields, members: m2, text: t };
+    return Schema { nodes: n2, fields: fields, members: m2, text: t, pats: pats };
 }
 
 // Give the object node `object` a field `name` whose value matches `node`.
 // Answers the schema -- and, through `last_slot`, the field's slot is
 // `slot_count - 1` straight after.
 pub fn add_field[&h, &v](heap: &!h Heap, s: Schema, object: int, name: &v [byte], node: int, required: bool) -> [heap] Schema {
-    let Schema { nodes, fields, members, text } = s;
+    let Schema { nodes, fields, members, text, pats } = s;
     var t = text;
     var at = 0;
     borrow t as &tr in {
@@ -306,7 +309,7 @@ pub fn add_field[&h, &v](heap: &!h Heap, s: Schema, object: int, name: &v [byte]
         vec.set(w, base + 3, id);
         vec.set(w, base + 5, vec.get(w, base + 5) + 1);
     }
-    return Schema { nodes: n, fields: f2, members: members, text: t };
+    return Schema { nodes: n, fields: f2, members: members, text: t, pats: pats };
 }
 
 // The slot of the field most recently added: `slot_count - 1`.
@@ -374,6 +377,10 @@ pub fn err_nul() -> [] int {
     return 12;
 }
 
+pub fn err_pattern() -> [] int {
+    return 13;
+}
+
 // The size of an `errs` slice that can hold `n` errors.
 pub fn errors_len(n: int) -> [] int {
     return 1 + n * error_width();
@@ -435,6 +442,9 @@ pub fn code_name(code: int) -> [] &static [byte] {
     if code == 12 {
         return "nul";
     }
+    if code == 13 {
+        return "pattern";
+    }
     return "unknown";
 }
 
@@ -475,6 +485,9 @@ pub fn code_message(code: int) -> [] &static [byte] {
     }
     if code == 12 {
         return "must not contain U+0000";
+    }
+    if code == 13 {
+        return "does not match the pattern";
     }
     return "is invalid";
 }
@@ -868,6 +881,9 @@ pub fn check_text[&s, &t](s: &s Schema, node: int, text: &t [byte]) -> [] int {
         if node_at(s, node, 6) == 1 && text_has_nul(text) {
             return err_nul();
         }
+        if node_at(s, node, 7) > 0 && !pattern_matches(s, node_at(s, node, 7) - 1, text, false) {
+            return err_pattern();
+        }
         return 0;
     }
     return err_type();
@@ -946,6 +962,9 @@ fn check[&s, &b, &t, &u, &e](s: &s Schema, node: int, body: &b [byte], tape: &t 
             }
             if node_at(s, node, 6) == 1 && has_nul(json.string_view(body, tape, at)) {
                 fail(errs, err_nul(), node, at, 0 - 1);
+            }
+            if node_at(s, node, 7) > 0 && !pattern_matches(s, node_at(s, node, 7) - 1, json.string_view(body, tape, at), true) {
+                fail(errs, err_pattern(), node, at, 0 - 1);
             }
         }
         return 0;
@@ -1176,6 +1195,11 @@ fn write_type[&h](heap: &!h Heap, w: json.Writer, name: &static [byte], nullable
     return o;
 }
 
+// What `forbid_nul` writes: no U+0000 anywhere.
+fn nul_pattern() -> [] &static [byte] {
+    return "^[^\\u0000]*$";
+}
+
 fn write_node[&h, &s](heap: &!h Heap, sc: &s Schema, node: int, w: json.Writer) -> [heap] json.Writer {
     let kind = node_at(sc, node, 0);
     let nullable = node_at(sc, node, 1) & flag_nullable() != 0;
@@ -1206,9 +1230,15 @@ fn write_node[&h, &s](heap: &!h Heap, sc: &s Schema, node: int, w: json.Writer) 
             o = json.put_key(heap, o, "maxLength");
             o = json.put_int(heap, o, hi);
         }
-        if node_at(sc, node, 6) == 1 {
+        // One `pattern` keyword: the declared one if there is one, else the U+0000 rule's, which
+        // then goes in an `allOf` (below).
+        let declared = node_at(sc, node, 7) > 0;
+        if declared {
             o = json.put_key(heap, o, "pattern");
-            o = json.put_string(heap, o, "^[^\\u0000]*$");
+            o = json.put_string(heap, o, pattern_text(sc, node_at(sc, node, 7) - 1));
+        } else if node_at(sc, node, 6) == 1 {
+            o = json.put_key(heap, o, "pattern");
+            o = json.put_string(heap, o, nul_pattern());
         }
         if node_at(sc, node, 4) >= 0 {
             o = json.put_key(heap, o, "enum");
@@ -1224,6 +1254,15 @@ fn write_node[&h, &s](heap: &!h Heap, sc: &s Schema, node: int, w: json.Writer) 
             if nullable {
                 o = json.put_null(heap, o);
             }
+            o = json.end_array(heap, o);
+        }
+        if declared && node_at(sc, node, 6) == 1 {
+            o = json.put_key(heap, o, "allOf");
+            o = json.begin_array(heap, o);
+            o = json.begin_object(heap, o);
+            o = json.put_key(heap, o, "pattern");
+            o = json.put_string(heap, o, nul_pattern());
+            o = json.end_object(heap, o);
             o = json.end_array(heap, o);
         }
     } else if kind == kind_array() {

@@ -1,0 +1,2726 @@
+// `schema` -- a schema is data (`docs/design.md`).
+//
+// A `Schema` is a value built once, at start-up, and walked for every request:
+// an arena of nodes in a few `Vec[int]`s plus a byte pool for names, so there is
+// nothing to drop but the four allocations and nothing to chase but indices.
+// It is `res`: `drop` ends it.
+//
+//     var s = schema.empty(heap);
+//     let (s1, name) = schema.new_string(heap, s, 1, 64);
+//     let (s2, age) = schema.new_int(heap, s1, 0, 150);
+//     let (s3, user) = schema.new_object(heap, s2, true);
+//     s = schema.add_field(heap, s3, user, "name", name, true);
+//     s = schema.add_field(heap, s, user, "age", age, false);
+//
+// `validate` walks the schema and a `std.json` tape together and fills two
+// slices the caller provides, the way `http.parse` fills its table:
+//
+//   * `slots`, one entry per field of the schema (`slot_count`), holds the tape
+//     node of the value each field had, or -1. A field's slot is its ordinal
+//     in the order `add_field` was called across the whole schema, and
+//     `add_field` answers it. Fields reached through an array are not
+//     recorded: an object in an array has many values for one field, and the
+//     application reads those with `json.at`, which is safe because validation
+//     said the shape is right.
+//   * `errs` holds every error found, not the first: `errs[0]` is how many were
+//     found, followed by four ints each. The slice has room for as many as it
+//     has room for; the rest are counted and not stored, so a hostile body
+//     cannot make the list large.
+//
+// Decided, in `docs/design.md` §3, §11 and §12: no coercion (`"3"` is not an
+// integer; `1.0` is, as in JSON Schema); the first of a duplicate key wins, as it
+// does in `json.get`, so the validator and the reader agree on which value a
+// field has; a string's length is counted in code points, as JSON Schema counts it.
+
+module schema;
+
+import std.buffer;
+import std.bytes;
+import std.json;
+import std.vec;
+
+// ---------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------
+
+// A node is eight ints: its kind, flags, and six that mean different things per
+// kind. Written as functions so no number is bare at a use.
+fn node_width() -> [] int {
+    return 8;
+}
+
+fn kind_any() -> [] int {
+    return 1;
+}
+
+fn kind_bool() -> [] int {
+    return 2;
+}
+
+fn kind_int() -> [] int {
+    return 3;
+}
+
+fn kind_number() -> [] int {
+    return 4;
+}
+
+fn kind_string() -> [] int {
+    return 5;
+}
+
+fn kind_array() -> [] int {
+    return 6;
+}
+
+fn kind_object() -> [] int {
+    return 7;
+}
+
+// flags: bit 0, the value may be `null`.
+fn flag_nullable() -> [] int {
+    return 1;
+}
+
+// A field is five ints: where its name starts in `text`, its length, the
+// schema node of its value, 1 if it is required, and the next field of the same
+// object (or -1).
+fn field_width() -> [] int {
+    return 5;
+}
+
+// An enum member is three ints: where it starts in `text`, its length, and the
+// next member of the same string (or -1).
+fn member_width() -> [] int {
+    return 3;
+}
+
+// No lower bound is the lowest `int`, and no upper bound the highest: a bound
+// that nothing can violate is exactly no bound, so there is no separate "unset".
+pub fn int_min() -> [] int {
+    return 0 - 9223372036854775807 - 1;
+}
+
+pub fn int_max() -> [] int {
+    return 9223372036854775807;
+}
+
+pub res struct Schema {
+    nodes: vec.Vec[int],
+    fields: vec.Vec[int],
+    members: vec.Vec[int],
+    // Every field name, enum member and pattern, back to back.
+    text: buffer.Buffer,
+    // The compiled patterns (`src/pattern.cho`): a string node with one holds its place here, plus 1.
+    pats: vec.Vec[int],
+}
+
+pub fn empty[&h](heap: &!h Heap) -> [heap] Schema {
+    return Schema { nodes: vec.empty(heap, 64, 0), fields: vec.empty(heap, 32, 0), members: vec.empty(heap, 8, 0), text: buffer.empty(heap, 256), pats: vec.empty(heap, 8, 0) };
+}
+
+pub fn drop[&h](heap: &!h Heap, s: Schema) -> [heap] int {
+    let Schema { nodes, fields, members, text, pats } = s;
+    let n = vec.drop(heap, nodes) / node_width();
+    vec.drop(heap, fields);
+    vec.drop(heap, members);
+    buffer.drop(heap, text);
+    vec.drop(heap, pats);
+    return n;
+}
+
+// How many nodes there are.
+pub fn node_count[&s](s: &s Schema) -> [] int {
+    return vec.size(s.nodes) / node_width();
+}
+
+// How many fields there are across the whole schema: the size of the `slots`
+// slice `validate` wants.
+pub fn slot_count[&s](s: &s Schema) -> [] int {
+    return vec.size(s.fields) / field_width();
+}
+
+// ---------------------------------------------------------------------
+// Building
+// ---------------------------------------------------------------------
+
+fn push_node[&h](heap: &!h Heap, s: Schema, kind: int, a: int, b: int, c: int, d: int, e: int) -> [heap] (Schema, int) {
+    let Schema { nodes, fields, members, text, pats } = s;
+    var v = nodes;
+    var id = 0;
+    borrow v as &vr in {
+        id = vec.size(vr) / node_width();
+    }
+    v = vec.push(heap, v, kind);
+    v = vec.push(heap, v, 0);
+    v = vec.push(heap, v, a);
+    v = vec.push(heap, v, b);
+    v = vec.push(heap, v, c);
+    v = vec.push(heap, v, d);
+    v = vec.push(heap, v, e);
+    v = vec.push(heap, v, 0);
+    return (Schema { nodes: v, fields: fields, members: members, text: text, pats: pats }, id);
+}
+
+// Any value at all, `null` included.
+pub fn new_any[&h](heap: &!h Heap, s: Schema) -> [heap] (Schema, int) {
+    return push_node(heap, s, kind_any(), 0, 0, 0, 0, 0);
+}
+
+pub fn new_bool[&h](heap: &!h Heap, s: Schema) -> [heap] (Schema, int) {
+    return push_node(heap, s, kind_bool(), 0, 0, 0, 0, 0);
+}
+
+// An integer in `lo..=hi`: `int_min()` and `int_max()` for no bound. A whole
+// number written as a float (`150.0`, `1.5e2`) is an integer, as in JSON Schema;
+// one with a fraction (`1.5`) is a `type` error, and one outside `int`'s range is
+// an error of its own (`range`) rather than a wrap.
+pub fn new_int[&h](heap: &!h Heap, s: Schema, lo: int, hi: int) -> [heap] (Schema, int) {
+    return push_node(heap, s, kind_int(), lo, hi, 0, 0, 0);
+}
+
+// Any JSON number. (Bounds on a float need the inverse of `bits_of`, which the
+// language does not have yet.)
+pub fn new_number[&h](heap: &!h Heap, s: Schema) -> [heap] (Schema, int) {
+    return push_node(heap, s, kind_number(), 0, 0, 0, 0, 0);
+}
+
+// A string of `min..=max` code points (as JSON Schema counts them). `add_choice` restricts it to a
+// set of values.
+pub fn new_string[&h](heap: &!h Heap, s: Schema, min: int, max: int) -> [heap] (Schema, int) {
+    return push_node(heap, s, kind_string(), min, max, 0 - 1, 0 - 1, 0);
+}
+
+// The string node refuses U+0000 (in any spelling: `\u0000` is the only one JSON allows). For a
+// service whose store cannot hold it -- PostgreSQL `text` cannot -- so that the API's contract
+// says so, instead of a request the document accepts failing later: the JSON Schema generated for
+// the node carries `"pattern":"^[^\u0000]*$"`. Nothing else changes about the node.
+pub fn forbid_nul(s: Schema, node: int) -> [] Schema {
+    let Schema { nodes, fields, members, text, pats } = s;
+    var v = nodes;
+    borrow mut v as &!w in {
+        vec.set(w, node * node_width() + 6, 1);
+    }
+    return Schema { nodes: v, fields: fields, members: members, text: text, pats: pats };
+}
+
+// An array of `min..=max` elements, each matching `item`.
+pub fn new_array[&h](heap: &!h Heap, s: Schema, item: int, min: int, max: int) -> [heap] (Schema, int) {
+    return push_node(heap, s, kind_array(), item, min, max, 0, 0);
+}
+
+// An object. `strict` refuses a key no field names; otherwise it is ignored.
+pub fn new_object[&h](heap: &!h Heap, s: Schema, strict: bool) -> [heap] (Schema, int) {
+    var flag = 0;
+    if strict {
+        flag = 1;
+    }
+    return push_node(heap, s, kind_object(), 0 - 1, 0 - 1, flag, 0, 0);
+}
+
+// The node may also be `null`.
+pub fn make_nullable(s: Schema, node: int) -> [] Schema {
+    let Schema { nodes, fields, members, text, pats } = s;
+    var v = nodes;
+    borrow mut v as &!w in {
+        vec.set(w, node * node_width() + 1, 1);
+    }
+    return Schema { nodes: v, fields: fields, members: members, text: text, pats: pats };
+}
+
+// Add `value` to the values the string node `node` may take. A string with no
+// member may be anything; with some, only those.
+pub fn add_choice[&h, &v](heap: &!h Heap, s: Schema, node: int, value: &v [byte]) -> [heap] Schema {
+    let Schema { nodes, fields, members, text, pats } = s;
+    var t = text;
+    var at = 0;
+    borrow t as &tr in {
+        at = buffer.size(tr);
+    }
+    t = buffer.append(heap, t, value);
+    var m = members;
+    var id = 0;
+    borrow m as &mr in {
+        id = vec.size(mr) / member_width();
+    }
+    m = vec.push(heap, m, at);
+    m = vec.push(heap, m, len(value));
+    m = vec.push(heap, m, 0 - 1);
+    var n = nodes;
+    borrow mut n as &!w in {
+        let base = node * node_width();
+        let tail = vec.get(w, base + 5);
+        if tail < 0 {
+            vec.set(w, base + 4, id);
+        }
+    }
+    var m2 = m;
+    var n2 = n;
+    borrow mut n2 as &!w in {
+        let base = node * node_width();
+        let tail = vec.get(w, base + 5);
+        if tail >= 0 {
+            borrow mut m2 as &!mw in {
+                vec.set(mw, tail * member_width() + 2, id);
+            }
+        }
+        vec.set(w, base + 5, id);
+    }
+    return Schema { nodes: n2, fields: fields, members: m2, text: t, pats: pats };
+}
+
+// Give the object node `object` a field `name` whose value matches `node`.
+// Answers the schema -- and, through `last_slot`, the field's slot is
+// `slot_count - 1` straight after.
+pub fn add_field[&h, &v](heap: &!h Heap, s: Schema, object: int, name: &v [byte], node: int, required: bool) -> [heap] Schema {
+    let Schema { nodes, fields, members, text, pats } = s;
+    var t = text;
+    var at = 0;
+    borrow t as &tr in {
+        at = buffer.size(tr);
+    }
+    t = buffer.append(heap, t, name);
+    var f = fields;
+    var id = 0;
+    borrow f as &fr in {
+        id = vec.size(fr) / field_width();
+    }
+    var req = 0;
+    if required {
+        req = 1;
+    }
+    f = vec.push(heap, f, at);
+    f = vec.push(heap, f, len(name));
+    f = vec.push(heap, f, node);
+    f = vec.push(heap, f, req);
+    f = vec.push(heap, f, 0 - 1);
+    var n = nodes;
+    var f2 = f;
+    borrow mut n as &!w in {
+        let base = object * node_width();
+        let tail = vec.get(w, base + 3);
+        if tail < 0 {
+            vec.set(w, base + 2, id);
+        } else {
+            borrow mut f2 as &!fw in {
+                vec.set(fw, tail * field_width() + 4, id);
+            }
+        }
+        vec.set(w, base + 3, id);
+        vec.set(w, base + 5, vec.get(w, base + 5) + 1);
+    }
+    return Schema { nodes: n, fields: f2, members: members, text: t, pats: pats };
+}
+
+// The slot of the field most recently added: `slot_count - 1`.
+pub fn last_slot[&s](s: &s Schema) -> [] int {
+    return slot_count(s) - 1;
+}
+
+// ---------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------
+
+// An error is four ints: its code, the schema node that was being checked, the
+// tape node it is about (the offending value, or for `required` the object
+// that lacks the field, or for `unknown` the key), and the field's slot for
+// `required` (else -1).
+fn error_width() -> [] int {
+    return 4;
+}
+
+pub fn err_type() -> [] int {
+    return 1;
+}
+
+pub fn err_required() -> [] int {
+    return 2;
+}
+
+pub fn err_unknown() -> [] int {
+    return 3;
+}
+
+pub fn err_minimum() -> [] int {
+    return 4;
+}
+
+pub fn err_maximum() -> [] int {
+    return 5;
+}
+
+pub fn err_min_length() -> [] int {
+    return 6;
+}
+
+pub fn err_max_length() -> [] int {
+    return 7;
+}
+
+pub fn err_choice() -> [] int {
+    return 8;
+}
+
+pub fn err_min_items() -> [] int {
+    return 9;
+}
+
+pub fn err_max_items() -> [] int {
+    return 10;
+}
+
+pub fn err_range() -> [] int {
+    return 11;
+}
+
+pub fn err_nul() -> [] int {
+    return 12;
+}
+
+pub fn err_pattern() -> [] int {
+    return 13;
+}
+
+// The size of an `errs` slice that can hold `n` errors.
+pub fn errors_len(n: int) -> [] int {
+    return 1 + n * error_width();
+}
+
+// How many errors validation found, including any it had no room to store.
+pub fn error_count[&e](errs: &e [int]) -> [] int {
+    return errs[0];
+}
+
+// How many of them are stored.
+pub fn errors_stored[&e](errs: &e [int]) -> [] int {
+    let room = (len(errs) - 1) / error_width();
+    if errs[0] < room {
+        return errs[0];
+    }
+    return room;
+}
+
+pub fn error_code[&e](errs: &e [int], i: int) -> [] int {
+    return errs[1 + i * error_width()];
+}
+
+// A short stable name for a code: what a client switches on.
+pub fn code_name(code: int) -> [] &static [byte] {
+    if code == 1 {
+        return "type";
+    }
+    if code == 2 {
+        return "required";
+    }
+    if code == 3 {
+        return "unknown";
+    }
+    if code == 4 {
+        return "minimum";
+    }
+    if code == 5 {
+        return "maximum";
+    }
+    if code == 6 {
+        return "min_length";
+    }
+    if code == 7 {
+        return "max_length";
+    }
+    if code == 8 {
+        return "choice";
+    }
+    if code == 9 {
+        return "min_items";
+    }
+    if code == 10 {
+        return "max_items";
+    }
+    if code == 11 {
+        return "range";
+    }
+    if code == 12 {
+        return "nul";
+    }
+    if code == 13 {
+        return "pattern";
+    }
+    return "unknown";
+}
+
+// The sentence for a code.
+pub fn code_message(code: int) -> [] &static [byte] {
+    if code == 1 {
+        return "has the wrong type";
+    }
+    if code == 2 {
+        return "is required";
+    }
+    if code == 3 {
+        return "is not a known field";
+    }
+    if code == 4 {
+        return "is below the minimum";
+    }
+    if code == 5 {
+        return "is above the maximum";
+    }
+    if code == 6 {
+        return "is too short";
+    }
+    if code == 7 {
+        return "is too long";
+    }
+    if code == 8 {
+        return "is not one of the allowed values";
+    }
+    if code == 9 {
+        return "has too few items";
+    }
+    if code == 10 {
+        return "has too many items";
+    }
+    if code == 11 {
+        return "is outside the range of an integer";
+    }
+    if code == 12 {
+        return "must not contain U+0000";
+    }
+    if code == 13 {
+        return "does not match the pattern";
+    }
+    return "is invalid";
+}
+
+fn fail[&e](errs: &!e [int], code: int, node: int, at: int, slot: int) -> [] int {
+    let n = errs[0];
+    let room = (len(errs) - 1) / error_width();
+    if n < room {
+        let base = 1 + n * error_width();
+        errs[base] = code;
+        errs[base + 1] = node;
+        errs[base + 2] = at;
+        errs[base + 3] = slot;
+    }
+    errs[0] = n + 1;
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Validating
+// ---------------------------------------------------------------------
+
+fn node_at[&s](s: &s Schema, node: int, field: int) -> [] int {
+    return vec.get(s.nodes, node * node_width() + field);
+}
+
+// Whether `at` is a string equal to any member of the string node `node`.
+fn is_member[&s, &b, &t](s: &s Schema, node: int, body: &b [byte], tape: &t [int], at: int) -> [] bool {
+    var m = node_at(s, node, 4);
+    let pool = buffer.bytes(s.text);
+    while m >= 0 {
+        let off = vec.get(s.members, m * member_width());
+        let n = vec.get(s.members, m * member_width() + 1);
+        if json.string_equals(body, tape, at, pool[off..off + n]) {
+            return true;
+        }
+        m = vec.get(s.members, m * member_width() + 2);
+    }
+    return false;
+}
+
+fn field_name[&s](s: &s Schema, field: int) -> [] &s [byte] {
+    let off = vec.get(s.fields, field * field_width());
+    let n = vec.get(s.fields, field * field_width() + 1);
+    return buffer.bytes(s.text)[off..off + n];
+}
+
+// Whether the object at `obj` has a key `key` names no field of `object_node`.
+fn check_unknown[&s, &b, &t, &e](s: &s Schema, object_node: int, body: &b [byte], tape: &t [int], obj: int, errs: &!e [int]) -> [] int {
+    var k = obj + 1;
+    var left = json.count(tape, obj);
+    while left > 0 {
+        var known = false;
+        var f = node_at(s, object_node, 2);
+        while f >= 0 && !known {
+            if json.string_equals(body, tape, k, field_name(s, f)) {
+                known = true;
+            }
+            f = vec.get(s.fields, f * field_width() + 4);
+        }
+        if !known {
+            fail(errs, err_unknown(), object_node, k, 0 - 1);
+        }
+        k = json.skip(tape, k + 1);
+        left = left - 1;
+    }
+    return 0;
+}
+
+// The value of the four hex digits at `raw[at..at + 4]`, or -1.
+fn hex4[&r](raw: &r [byte], at: int) -> [] int {
+    if at + 4 > len(raw) {
+        return 0 - 1;
+    }
+    var v = 0;
+    var i = 0;
+    while i < 4 {
+        let c = int_of(raw[at + i]);
+        var d = 0 - 1;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        }
+        if d < 0 {
+            return 0 - 1;
+        }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+// How many code points the string whose text between the quotes is `raw` has,
+// counted as JSON Schema counts `minLength` and `maxLength`.
+//
+// `raw` is the source text, escapes and all, which `std.json` has already
+// checked is well-formed UTF-8 with no lone surrogate -- so a byte that is not a
+// continuation byte starts a code point, `\n` and its kind are one, `\uXXXX` is
+// one, and a surrogate pair (`\ud83d\ude00`) is one. Nothing is decoded and
+// nothing is allocated, which is why the validator needs no heap.
+fn code_points[&r](raw: &r [byte]) -> [] int {
+    var n = 0;
+    var i = 0;
+    while i < len(raw) {
+        let c = int_of(raw[i]);
+        if c == 92 && i + 1 < len(raw) {
+            if int_of(raw[i + 1]) == 117 {
+                let high = hex4(raw, i + 2);
+                if high >= 55296 && high <= 56319 {
+                    i = i + 12;
+                } else {
+                    i = i + 6;
+                }
+            } else {
+                i = i + 2;
+            }
+            n = n + 1;
+        } else {
+            if c & 192 != 128 {
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return n;
+}
+
+// Whether the string whose text between the quotes is `raw` holds U+0000: the escape `\u0000`.
+// Walks the escapes as `code_points` does, so `\\u0000` (a backslash, then the characters `u0000`)
+// is not one.
+fn has_nul[&r](raw: &r [byte]) -> [] bool {
+    var i = 0;
+    while i < len(raw) {
+        if int_of(raw[i]) == 92 && i + 1 < len(raw) {
+            if int_of(raw[i + 1]) == 117 {
+                if hex4(raw, i + 2) == 0 {
+                    return true;
+                }
+                i = i + 6;
+            } else {
+                i = i + 2;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+// Whether the number at `at` is an integer, JSON Schema's way: `150`, and also
+// `150.0` and `1.5e2`, which is what a client that serializes a float sends for
+// a whole number. 0: it is not one (a string, a boolean, `1.5`); 1: it is, and it
+// fits an `int`; 2: it is, and it does not.
+//
+// `docs/design.md` §11: this used to be "`1.0` is not an integer", and a
+// Schemathesis run against a real service showed that the generated schema said
+// `"type":"integer"` -- which accepts `150.0` -- while the validator refused it.
+fn integral[&b, &t](body: &b [byte], tape: &t [int], at: int) -> [] int {
+    if json.is_int(tape, at) {
+        if json.fits_int(body, tape, at) {
+            return 1;
+        }
+        return 2;
+    }
+    if json.kind(tape, at) != json.kind_float() {
+        return 0;
+    }
+    let x = json.to_float(body, tape, at);
+    // 2^63: every float at or past it is a whole number that no `int` holds.
+    if x >= 9223372036854775808.0 || x < 0.0 - 9223372036854775808.0 {
+        return 2;
+    }
+    if float_of(truncate(x)) == x {
+        return 1;
+    }
+    return 0;
+}
+
+// The value of an integer node, `150` and `150.0` alike. For use on a slot after
+// `validate` said 0, where the node is known to be an integer that fits; 0 for
+// anything else.
+pub fn to_int[&b, &t](body: &b [byte], tape: &t [int], at: int) -> [] int {
+    if json.is_int(tape, at) {
+        return json.to_int(body, tape, at);
+    }
+    if integral(body, tape, at) == 1 {
+        return truncate(json.to_float(body, tape, at));
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Text that is not JSON: a path segment, a query value, a header
+// ---------------------------------------------------------------------
+//
+// `docs/design.md` §14. A parameter of an HTTP request arrives as text, with no tape, and
+// the node that documents it is the node that must judge it. `check_text` is `check` for a
+// scalar node and a byte string: the same codes, the same bounds, no coercion. The text is what
+// the caller hands over, *already decoded* (percent-decoding needs a destination buffer, and a
+// validator that allocates would not be this one); a header needs none.
+
+// `text` as a decimal integer: `(0, 0)` if it is not one (an optional `-`, then one or more
+// ASCII digits and nothing else), `(1, value)` if it fits an `int`, `(2, 0)` if it does not.
+// `+5`, `5.0`, ` 5`, `0x5` and the empty text are not integers. Leading zeros are digits.
+// The magnitude is built and checked against `int_max()` before each step, so nothing wraps.
+// (`-9223372036854775808` is therefore `(2, 0)`: the one value a magnitude cannot hold.)
+fn parse_decimal[&t](text: &t [byte]) -> [] (int, int) {
+    var i = 0;
+    var neg = false;
+    if len(text) > 0 && int_of(text[0]) == 45 {
+        neg = true;
+        i = 1;
+    }
+    if i >= len(text) {
+        return (0, 0);
+    }
+    var n = 0;
+    var fits = true;
+    while i < len(text) {
+        let c = int_of(text[i]);
+        if c < 48 || c > 57 {
+            return (0, 0);
+        }
+        if fits {
+            let d = c - 48;
+            if n > (int_max() - d) / 10 {
+                fits = false;
+            } else {
+                n = n * 10 + d;
+            }
+        }
+        i = i + 1;
+    }
+    if !fits {
+        return (2, 0);
+    }
+    if neg {
+        return (1, 0 - n);
+    }
+    return (1, n);
+}
+
+// How many code points `text` holds if it is well-formed UTF-8 (shortest forms only, no
+// surrogate, nothing past U+10FFFF), else -1. JSON text arrives checked by `std.json`; a
+// header or a decoded path segment has not been checked by anyone.
+fn utf8_points[&t](text: &t [byte]) -> [] int {
+    var n = 0;
+    var i = 0;
+    while i < len(text) {
+        let c = int_of(text[i]);
+        var need = 0;
+        var cp = c;
+        if c >= 128 {
+            if c >= 194 && c <= 223 {
+                need = 1;
+                cp = c & 31;
+            } else if c >= 224 && c <= 239 {
+                need = 2;
+                cp = c & 15;
+            } else if c >= 240 && c <= 244 {
+                need = 3;
+                cp = c & 7;
+            } else {
+                return 0 - 1;
+            }
+        }
+        if i + need >= len(text) {
+            return 0 - 1;
+        }
+        var k = 1;
+        while k <= need {
+            let b = int_of(text[i + k]);
+            if b & 192 != 128 {
+                return 0 - 1;
+            }
+            cp = cp * 64 + (b & 63);
+            k = k + 1;
+        }
+        if need == 2 && cp < 2048 {
+            return 0 - 1;
+        }
+        if need == 3 && (cp < 65536 || cp > 1114111) {
+            return 0 - 1;
+        }
+        if cp >= 55296 && cp <= 57343 {
+            return 0 - 1;
+        }
+        n = n + 1;
+        i = i + need + 1;
+    }
+    return n;
+}
+
+fn text_has_nul[&t](text: &t [byte]) -> [] bool {
+    var i = 0;
+    while i < len(text) {
+        if int_of(text[i]) == 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn text_is_member[&s, &t](s: &s Schema, node: int, text: &t [byte]) -> [] bool {
+    var m = node_at(s, node, 4);
+    let pool = buffer.bytes(s.text);
+    while m >= 0 {
+        let off = vec.get(s.members, m * member_width());
+        let n = vec.get(s.members, m * member_width() + 1);
+        if bytes.equal(pool[off..off + n], text) {
+            return true;
+        }
+        m = vec.get(s.members, m * member_width() + 2);
+    }
+    return false;
+}
+
+// What kind of scalar a node is, for a caller that keeps the value of a parameter in the shape its
+// node says (`cancho-web`'s slot table): an integer, a bool, a string. A node that is none of them
+// (`any`, `number`, an array, an object) is none of the three.
+pub fn is_int[&s](s: &s Schema, node: int) -> [] bool {
+    return node_at(s, node, 0) == kind_int();
+}
+
+pub fn is_bool[&s](s: &s Schema, node: int) -> [] bool {
+    return node_at(s, node, 0) == kind_bool();
+}
+
+pub fn is_string[&s](s: &s Schema, node: int) -> [] bool {
+    return node_at(s, node, 0) == kind_string();
+}
+
+// Judge `text` against the scalar node `node`: 0 if it is a value of the node, else the code
+// of the first thing wrong (`err_type`, `err_range`, `err_minimum`, `err_maximum`,
+// `err_min_length`, `err_max_length`, `err_choice`, `err_nul`), in that order per kind.
+//
+//   * integer: `parse_decimal`'s spelling, then the node's bounds. `150.0` is *not* accepted:
+//     JSON's `150.0` is a number whose value is whole, and a query string has no such thing.
+//   * bool: exactly `true` or `false`.
+//   * string: well-formed UTF-8 (else `type`), then length in code points, `add_choice`, and
+//     `forbid_nul`, as for a body.
+//   * any: everything. A number, array or object node is not something a parameter can be:
+//     `type` for every text, so a mistaken declaration refuses rather than accepts.
+//
+// Nullability is not consulted: text has no `null`.
+pub fn check_text[&s, &t](s: &s Schema, node: int, text: &t [byte]) -> [] int {
+    let kind = node_at(s, node, 0);
+    if kind == kind_any() {
+        return 0;
+    }
+    if kind == kind_bool() {
+        if bytes.equal(text, "true") || bytes.equal(text, "false") {
+            return 0;
+        }
+        return err_type();
+    }
+    if kind == kind_int() {
+        let (shape, value) = parse_decimal(text);
+        if shape == 0 {
+            return err_type();
+        }
+        if shape == 2 {
+            return err_range();
+        }
+        if value < node_at(s, node, 2) {
+            return err_minimum();
+        }
+        if value > node_at(s, node, 3) {
+            return err_maximum();
+        }
+        return 0;
+    }
+    if kind == kind_string() {
+        let n = utf8_points(text);
+        if n < 0 {
+            return err_type();
+        }
+        if n < node_at(s, node, 2) {
+            return err_min_length();
+        }
+        if n > node_at(s, node, 3) {
+            return err_max_length();
+        }
+        if node_at(s, node, 4) >= 0 && !text_is_member(s, node, text) {
+            return err_choice();
+        }
+        if node_at(s, node, 6) == 1 && text_has_nul(text) {
+            return err_nul();
+        }
+        if node_at(s, node, 7) > 0 && !pattern_matches(s, node_at(s, node, 7) - 1, text, false) {
+            return err_pattern();
+        }
+        return 0;
+    }
+    return err_type();
+}
+
+// The integer `text` spells, for a text `check_text` said 0 about on an integer node; 0 for
+// anything else, as `to_int` is for a body.
+pub fn int_of_text[&t](text: &t [byte]) -> [] int {
+    let (shape, value) = parse_decimal(text);
+    if shape == 1 {
+        return value;
+    }
+    return 0;
+}
+
+// Whether `text` is `true`, for a text `check_text` said 0 about on a bool node.
+pub fn bool_of_text[&t](text: &t [byte]) -> [] bool {
+    return bytes.equal(text, "true");
+}
+
+// Check the value at tape node `at` against schema node `node`. `track` says
+// whether fields may be written to `slots`: false inside an array.
+fn check[&s, &b, &t, &u, &e](s: &s Schema, node: int, body: &b [byte], tape: &t [int], at: int, slots: &!u [int], errs: &!e [int], track: bool) -> [] int {
+    let kind = node_at(s, node, 0);
+    if kind == kind_any() {
+        return 0;
+    }
+    if json.is_null(tape, at) {
+        if node_at(s, node, 1) & flag_nullable() == 0 {
+            fail(errs, err_type(), node, at, 0 - 1);
+        }
+        return 0;
+    }
+    if kind == kind_bool() {
+        if !json.is_bool(tape, at) {
+            fail(errs, err_type(), node, at, 0 - 1);
+        }
+        return 0;
+    }
+    if kind == kind_number() {
+        if !json.is_number(tape, at) {
+            fail(errs, err_type(), node, at, 0 - 1);
+        }
+        return 0;
+    }
+    if kind == kind_int() {
+        let shape = integral(body, tape, at);
+        if shape == 0 {
+            fail(errs, err_type(), node, at, 0 - 1);
+        } else if shape == 2 {
+            fail(errs, err_range(), node, at, 0 - 1);
+        } else {
+            let value = to_int(body, tape, at);
+            if value < node_at(s, node, 2) {
+                fail(errs, err_minimum(), node, at, 0 - 1);
+            }
+            if value > node_at(s, node, 3) {
+                fail(errs, err_maximum(), node, at, 0 - 1);
+            }
+        }
+        return 0;
+    }
+    if kind == kind_string() {
+        if !json.is_string(tape, at) {
+            fail(errs, err_type(), node, at, 0 - 1);
+        } else {
+            let n = code_points(json.string_view(body, tape, at));
+            if n < node_at(s, node, 2) {
+                fail(errs, err_min_length(), node, at, 0 - 1);
+            }
+            if n > node_at(s, node, 3) {
+                fail(errs, err_max_length(), node, at, 0 - 1);
+            }
+            if node_at(s, node, 4) >= 0 && !is_member(s, node, body, tape, at) {
+                fail(errs, err_choice(), node, at, 0 - 1);
+            }
+            if node_at(s, node, 6) == 1 && has_nul(json.string_view(body, tape, at)) {
+                fail(errs, err_nul(), node, at, 0 - 1);
+            }
+            if node_at(s, node, 7) > 0 && !pattern_matches(s, node_at(s, node, 7) - 1, json.string_view(body, tape, at), true) {
+                fail(errs, err_pattern(), node, at, 0 - 1);
+            }
+        }
+        return 0;
+    }
+    if kind == kind_array() {
+        if !json.is_array(tape, at) {
+            fail(errs, err_type(), node, at, 0 - 1);
+        } else {
+            let n = json.count(tape, at);
+            if n < node_at(s, node, 3) {
+                fail(errs, err_min_items(), node, at, 0 - 1);
+            }
+            if n > node_at(s, node, 4) {
+                fail(errs, err_max_items(), node, at, 0 - 1);
+            }
+            var j = at + 1;
+            var left = n;
+            while left > 0 {
+                check(s, node_at(s, node, 2), body, tape, j, slots, errs, false);
+                j = json.skip(tape, j);
+                left = left - 1;
+            }
+        }
+        return 0;
+    }
+    // An object.
+    if !json.is_object(tape, at) {
+        fail(errs, err_type(), node, at, 0 - 1);
+        return 0;
+    }
+    var f = node_at(s, node, 2);
+    while f >= 0 {
+        let name = field_name(s, f);
+        let v = json.get(body, tape, at, name);
+        if v >= 0 {
+            if track {
+                slots[f] = v;
+            }
+            check(s, vec.get(s.fields, f * field_width() + 2), body, tape, v, slots, errs, track);
+        } else if vec.get(s.fields, f * field_width() + 3) == 1 {
+            fail(errs, err_required(), node, at, f);
+        }
+        f = vec.get(s.fields, f * field_width() + 4);
+    }
+    if node_at(s, node, 4) == 1 {
+        check_unknown(s, node, body, tape, at, errs);
+    }
+    return 0;
+}
+
+// Validate the document parsed into `tape` (node 0) against schema node `root`.
+// Fills `slots` (`slot_count` ints, each -1 or a tape node) and `errs` (at least
+// `errors_len(1)` ints), and answers how many errors were found: 0 means the
+// body has the shape.
+pub fn validate[&s, &b, &t, &u, &e](s: &s Schema, root: int, body: &b [byte], tape: &t [int], slots: &!u [int], errs: &!e [int]) -> [] int {
+    var i = 0;
+    while i < len(slots) {
+        slots[i] = 0 - 1;
+        i = i + 1;
+    }
+    errs[0] = 0;
+    check(s, root, body, tape, 0, slots, errs, true);
+    return errs[0];
+}
+
+// ---------------------------------------------------------------------
+// Where an error is: an RFC 6901 JSON pointer
+// ---------------------------------------------------------------------
+
+// Append `text` to `out` as the body of a pointer segment: `~` written `~0` and
+// `/` written `~1` (RFC 6901 §3).
+fn push_escaped[&h, &r](heap: &!h Heap, out: buffer.Buffer, text: &r [byte]) -> [heap] buffer.Buffer {
+    var o = out;
+    var i = 0;
+    while i < len(text) {
+        let c = int_of(text[i]);
+        if c == 126 {
+            o = buffer.append(heap, o, "~0");
+        } else if c == 47 {
+            o = buffer.append(heap, o, "~1");
+        } else {
+            o = buffer.push(heap, o, text[i]);
+        }
+        i = i + 1;
+    }
+    return o;
+}
+
+// Append the key at tape node `k`, decoded, to `out` as a whole pointer segment.
+fn append_segment[&h, &b, &t](heap: &!h Heap, out: buffer.Buffer, body: &b [byte], tape: &t [int], k: int) -> [heap] buffer.Buffer {
+    var o = buffer.push(heap, out, byte_of(47));
+    let n = json.string_length(body, tape, k);
+    if n <= 0 {
+        return o;
+    }
+    let raw = box_slice(heap, n, byte_of(0));
+    borrow mut raw as &!w in {
+        let d = contents(w);
+        json.string_into(body, tape, k, d);
+        o = push_escaped(heap, o, d);
+    }
+    unbox_slice(heap, raw);
+    return o;
+}
+
+// The JSON pointer to stored error `i`: the path from the document root to the
+// value it is about, found by walking the tape (it has no parent links, and an
+// error stores indices rather than strings, so recording one allocates
+// nothing). For a missing required field the pointer names the field that is
+// not there.
+pub fn pointer[&h, &s, &b, &t, &e](heap: &!h Heap, s: &s Schema, body: &b [byte], tape: &t [int], errs: &e [int], i: int) -> [heap] buffer.Buffer {
+    let base = 1 + i * error_width();
+    let target = errs[base + 2];
+    let slot = errs[base + 3];
+    var out = buffer.empty(heap, 32);
+    var cur = 0;
+    var walking = true;
+    while walking && cur != target {
+        let kind = json.kind(tape, cur);
+        var next = 0 - 1;
+        if kind == json.kind_object() {
+            var k = cur + 1;
+            var left = json.count(tape, cur);
+            while left > 0 && next < 0 {
+                let v = k + 1;
+                let end = json.skip(tape, v);
+                if target == k {
+                    out = append_segment(heap, out, body, tape, k);
+                    next = target;
+                } else if target >= v && target < end {
+                    out = append_segment(heap, out, body, tape, k);
+                    next = v;
+                }
+                k = end;
+                left = left - 1;
+            }
+        } else if kind == json.kind_array() {
+            var j = cur + 1;
+            var index = 0;
+            var left = json.count(tape, cur);
+            while left > 0 && next < 0 {
+                let end = json.skip(tape, j);
+                if target >= j && target < end {
+                    out = buffer.push(heap, out, byte_of(47));
+                    out = buffer.push_nat(heap, out, index);
+                    next = j;
+                }
+                j = end;
+                index = index + 1;
+                left = left - 1;
+            }
+        }
+        if next < 0 {
+            walking = false;
+        } else {
+            cur = next;
+        }
+    }
+    if slot >= 0 {
+        out = buffer.push(heap, out, byte_of(47));
+        out = push_escaped(heap, out, field_name(s, slot));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------
+// problem+json
+// ---------------------------------------------------------------------
+
+// `application/problem+json` (RFC 9457) for what `validate` found:
+//
+//     {"type":"about:blank","title":..,"status":422,"count":N,
+//      "errors":[{"pointer":"/age","code":"maximum","detail":"is above the maximum"},..]}
+//
+// `count` is how many errors there were, which can exceed how many `errors`
+// lists if `errs` had no room for them all.
+pub fn problem[&h, &s, &b, &t, &e, &m](heap: &!h Heap, s: &s Schema, body: &b [byte], tape: &t [int], errs: &e [int], status: int, title: &m [byte]) -> [heap] buffer.Buffer {
+    var w = json.writer(heap, 256);
+    w = json.begin_object(heap, w);
+    w = json.put_key(heap, w, "type");
+    w = json.put_string(heap, w, "about:blank");
+    w = json.put_key(heap, w, "title");
+    w = json.put_string(heap, w, title);
+    w = json.put_key(heap, w, "status");
+    w = json.put_int(heap, w, status);
+    w = json.put_key(heap, w, "count");
+    w = json.put_int(heap, w, error_count(errs));
+    w = json.put_key(heap, w, "errors");
+    w = json.begin_array(heap, w);
+    var i = 0;
+    while i < errors_stored(errs) {
+        w = json.begin_object(heap, w);
+        w = json.put_key(heap, w, "pointer");
+        let p = pointer(heap, s, body, tape, errs, i);
+        borrow p as &pb in {
+            w = json.put_string(heap, w, buffer.bytes(pb));
+        }
+        buffer.drop(heap, p);
+        w = json.put_key(heap, w, "code");
+        w = json.put_string(heap, w, code_name(error_code(errs, i)));
+        w = json.put_key(heap, w, "detail");
+        w = json.put_string(heap, w, code_message(error_code(errs, i)));
+        w = json.end_object(heap, w);
+        i = i + 1;
+    }
+    w = json.end_array(heap, w);
+    w = json.end_object(heap, w);
+    return json.finish(w);
+}
+
+// ---------------------------------------------------------------------
+// JSON Schema (2020-12, which is what OpenAPI 3.1 uses)
+// ---------------------------------------------------------------------
+
+// The type keyword for a node: `"string"`, or `["string","null"]` if it may be
+// `null`. (A nullable *choice* is `enum` with `null` among its members, below:
+// `enum` applies to every type in JSON Schema, so that is the only way to say it.)
+fn write_type[&h](heap: &!h Heap, w: json.Writer, name: &static [byte], nullable: bool) -> [heap] json.Writer {
+    var o = json.put_key(heap, w, "type");
+    if nullable {
+        o = json.begin_array(heap, o);
+        o = json.put_string(heap, o, name);
+        o = json.put_string(heap, o, "null");
+        o = json.end_array(heap, o);
+    } else {
+        o = json.put_string(heap, o, name);
+    }
+    return o;
+}
+
+// What `forbid_nul` writes: no U+0000 anywhere.
+fn nul_pattern() -> [] &static [byte] {
+    return "^[^\\u0000]*$";
+}
+
+fn write_node[&h, &s](heap: &!h Heap, sc: &s Schema, node: int, w: json.Writer) -> [heap] json.Writer {
+    let kind = node_at(sc, node, 0);
+    let nullable = node_at(sc, node, 1) & flag_nullable() != 0;
+    var o = json.begin_object(heap, w);
+    if kind == kind_bool() {
+        o = write_type(heap, o, "boolean", nullable);
+    } else if kind == kind_number() {
+        o = write_type(heap, o, "number", nullable);
+    } else if kind == kind_int() {
+        o = write_type(heap, o, "integer", nullable);
+        if node_at(sc, node, 2) != int_min() {
+            o = json.put_key(heap, o, "minimum");
+            o = json.put_int(heap, o, node_at(sc, node, 2));
+        }
+        if node_at(sc, node, 3) != int_max() {
+            o = json.put_key(heap, o, "maximum");
+            o = json.put_int(heap, o, node_at(sc, node, 3));
+        }
+    } else if kind == kind_string() {
+        o = write_type(heap, o, "string", nullable);
+        let lo = node_at(sc, node, 2);
+        let hi = node_at(sc, node, 3);
+        if lo > 0 {
+            o = json.put_key(heap, o, "minLength");
+            o = json.put_int(heap, o, lo);
+        }
+        if hi != int_max() {
+            o = json.put_key(heap, o, "maxLength");
+            o = json.put_int(heap, o, hi);
+        }
+        // One `pattern` keyword: the declared one if there is one, else the U+0000 rule's, which
+        // then goes in an `allOf` (below).
+        let declared = node_at(sc, node, 7) > 0;
+        if declared {
+            o = json.put_key(heap, o, "pattern");
+            o = json.put_string(heap, o, pattern_text(sc, node_at(sc, node, 7) - 1));
+        } else if node_at(sc, node, 6) == 1 {
+            o = json.put_key(heap, o, "pattern");
+            o = json.put_string(heap, o, nul_pattern());
+        }
+        if node_at(sc, node, 4) >= 0 {
+            o = json.put_key(heap, o, "enum");
+            o = json.begin_array(heap, o);
+            var m = node_at(sc, node, 4);
+            let pool = buffer.bytes(sc.text);
+            while m >= 0 {
+                let off = vec.get(sc.members, m * member_width());
+                let n = vec.get(sc.members, m * member_width() + 1);
+                o = json.put_string(heap, o, pool[off..off + n]);
+                m = vec.get(sc.members, m * member_width() + 2);
+            }
+            if nullable {
+                o = json.put_null(heap, o);
+            }
+            o = json.end_array(heap, o);
+        }
+        if declared && node_at(sc, node, 6) == 1 {
+            o = json.put_key(heap, o, "allOf");
+            o = json.begin_array(heap, o);
+            o = json.begin_object(heap, o);
+            o = json.put_key(heap, o, "pattern");
+            o = json.put_string(heap, o, nul_pattern());
+            o = json.end_object(heap, o);
+            o = json.end_array(heap, o);
+        }
+    } else if kind == kind_array() {
+        o = write_type(heap, o, "array", nullable);
+        o = json.put_key(heap, o, "items");
+        o = write_node(heap, sc, node_at(sc, node, 2), o);
+        if node_at(sc, node, 3) > 0 {
+            o = json.put_key(heap, o, "minItems");
+            o = json.put_int(heap, o, node_at(sc, node, 3));
+        }
+        if node_at(sc, node, 4) != int_max() {
+            o = json.put_key(heap, o, "maxItems");
+            o = json.put_int(heap, o, node_at(sc, node, 4));
+        }
+    } else if kind == kind_object() {
+        o = write_type(heap, o, "object", nullable);
+        o = json.put_key(heap, o, "properties");
+        o = json.begin_object(heap, o);
+        var f = node_at(sc, node, 2);
+        var required = 0;
+        while f >= 0 {
+            o = json.put_key(heap, o, field_name(sc, f));
+            o = write_node(heap, sc, vec.get(sc.fields, f * field_width() + 2), o);
+            required = required + vec.get(sc.fields, f * field_width() + 3);
+            f = vec.get(sc.fields, f * field_width() + 4);
+        }
+        o = json.end_object(heap, o);
+        if required > 0 {
+            o = json.put_key(heap, o, "required");
+            o = json.begin_array(heap, o);
+            f = node_at(sc, node, 2);
+            while f >= 0 {
+                if vec.get(sc.fields, f * field_width() + 3) == 1 {
+                    o = json.put_string(heap, o, field_name(sc, f));
+                }
+                f = vec.get(sc.fields, f * field_width() + 4);
+            }
+            o = json.end_array(heap, o);
+        }
+        if node_at(sc, node, 4) == 1 {
+            o = json.put_key(heap, o, "additionalProperties");
+            o = json.put_bool(heap, o, false);
+        }
+    }
+    return json.end_object(heap, o);
+}
+
+// The JSON Schema for schema node `root`, compact. Deterministic: members, fields
+// and `required` come out in the order they were added, so the same schema is the
+// same bytes on every run and can be hashed, diffed and checked in.
+//
+// It says what `validate` accepts. A nullable string with choices lists `null`
+// among its `enum` members, because `enum` constrains every type.
+pub fn json_schema[&h, &s](heap: &!h Heap, sc: &s Schema, root: int) -> [heap] buffer.Buffer {
+    return json.finish(write_node(heap, sc, root, json.writer(heap, 256)));
+}
+
+// `pattern` -- a string node's regular expression (`docs/design.md` §15).
+//
+// The second file of the module `schema` (`src/schema.cho` is the first: its imports are the
+// module's, written once, there). `std` has no regular expressions, so this file has the smallest
+// engine the keyword needs, for a stated subset of ECMA-262:
+//
+//   * literals (any code point but `^ $ \ . * + ? ( ) [ ] { } |`), `.`, classes `[...]` and
+//     `[^...]` with ranges, the escapes `\d \D \w \W \s \S \n \t \r \f \v \0 \xHH \uXXXX` (a
+//     surrogate pair of `\u` escapes is one code point) and `\` before any of the syntax
+//     characters or `/` (and `-` inside a class);
+//   * `^` and `$` (the start and the end of the text: no multiline mode), anywhere;
+//   * `* + ? {n} {n,} {n,m}`, greedy or lazy (`*?`: the same set of texts matches either way);
+//   * groups `( )` and `(?: )`, and alternation `|`.
+//
+// Refused, each with its rule tag (`rule`): back-references (`\1`, `\k<..>`), lookaround
+// (`(?=`, `(?!`, `(?<=`, `(?<!`), and what else is not in the list (`\b`, `\B`, `\p{..}`, `\c`,
+// `\u{..}`, named groups, an octal `\01`, a lone surrogate, an empty class `[]`, a brace or bracket
+// that is not part of a quantifier or class).
+//
+// Matching is JSON Schema's: unanchored (the pattern may match anywhere in the text), on code
+// points (as the `u` flag and Python's `re` read a text). The pattern is compiled when it is
+// declared -- parsed, made a Thompson NFA, then a DFA by subset construction -- and the DFA is what
+// is stored, so matching is one table step per code point after a binary search of the
+// character intervals: no backtracking, no allocation, and time linear in the text. What makes the
+// DFA large is refused at declaration (`schema.pattern.size`), so the work and the memory of
+// declaring one are bounded too.
+
+// ---------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------
+
+// The rule tag of a refusal code: what `pattern_take` (and, in §16, `def_take`) answer.
+pub fn rule(code: int) -> [] &static [byte] {
+    if code == 1 {
+        return "schema.node";
+    }
+    if code == 2 {
+        return "schema.pattern.kind";
+    }
+    if code == 3 {
+        return "schema.pattern.twice";
+    }
+    if code == 4 {
+        return "schema.pattern.syntax";
+    }
+    if code == 5 {
+        return "schema.pattern.backreference";
+    }
+    if code == 6 {
+        return "schema.pattern.lookaround";
+    }
+    if code == 7 {
+        return "schema.pattern.unsupported";
+    }
+    if code == 8 {
+        return "schema.pattern.size";
+    }
+    return "";
+}
+
+fn rule_node() -> [] int {
+    return 1;
+}
+
+fn rule_kind() -> [] int {
+    return 2;
+}
+
+fn rule_twice() -> [] int {
+    return 3;
+}
+
+fn rule_syntax() -> [] int {
+    return 4;
+}
+
+fn rule_backreference() -> [] int {
+    return 5;
+}
+
+fn rule_lookaround() -> [] int {
+    return 6;
+}
+
+fn rule_unsupported() -> [] int {
+    return 7;
+}
+
+fn rule_size() -> [] int {
+    return 8;
+}
+
+// The limits past which a pattern is `schema.pattern.size`.
+fn max_pattern_bytes() -> [] int {
+    return 1024;
+}
+
+// The largest `n` or `m` of `{n,m}`.
+fn max_count() -> [] int {
+    return 1000;
+}
+
+// Groups inside groups: the parser and the compiler recurse once per level.
+fn max_depth() -> [] int {
+    return 32;
+}
+
+fn max_states() -> [] int {
+    return 512;
+}
+
+fn max_intervals() -> [] int {
+    return 256;
+}
+
+fn max_dfa() -> [] int {
+    return 256;
+}
+
+// Calls of `compile_node` for one pattern.
+fn max_steps() -> [] int {
+    return 100000;
+}
+
+fn max_code_point() -> [] int {
+    return 1114111;
+}
+
+// Bits used per int of a bit set: fewer than 63, so no shift reaches the sign.
+fn word_bits() -> [] int {
+    return 62;
+}
+
+// ---------------------------------------------------------------------
+// Parsing: the pattern's bytes to a syntax tree
+// ---------------------------------------------------------------------
+//
+// The parser works in slices it is handed, not on the heap: `st` holds its state, `ast` the
+// tree, `rg` the ranges of every set, `tmp` the ranges of the class being read.
+//
+//   st[0] position in the pattern     st[1] the first refusal (0: none)   st[2] group depth
+//   st[3] tree nodes                  st[4] range pairs in `rg`           st[5] pairs in `tmp`
+//   st[6] NFA states                  st[7] intervals (`build_dfa`)       st[8] `compile_node` calls
+//
+// A tree node is five ints: what it is, three that mean different things per kind, and the next
+// node of the list it is in. A set: (first pair in `rg`, how many). A sequence and an alternation:
+// their first child, the children chained by `next` -- last first, because the compiler builds an
+// NFA from its end. A repetition: (child, min, max or -1).
+
+fn ast_width() -> [] int {
+    return 5;
+}
+
+fn op_set() -> [] int {
+    return 1;
+}
+
+fn op_seq() -> [] int {
+    return 2;
+}
+
+fn op_alt() -> [] int {
+    return 3;
+}
+
+fn op_rep() -> [] int {
+    return 4;
+}
+
+fn op_bol() -> [] int {
+    return 5;
+}
+
+fn op_eol() -> [] int {
+    return 6;
+}
+
+fn refuse[&s](st: &!s [int], code: int) -> [] int {
+    if st[1] == 0 {
+        st[1] = code;
+    }
+    return 0;
+}
+
+// The byte at the position, or -1 at the end.
+fn peek[&p, &s](p: &p [byte], st: &!s [int]) -> [] int {
+    if st[0] < len(p) {
+        return int_of(p[st[0]]);
+    }
+    return 0 - 1;
+}
+
+fn byte_at[&p](p: &p [byte], i: int) -> [] int {
+    if i >= 0 && i < len(p) {
+        return int_of(p[i]);
+    }
+    return 0 - 1;
+}
+
+fn new_ast[&s, &a](st: &!s [int], ast: &!a [int], op: int, a: int, b: int, c: int) -> [] int {
+    let id = st[3];
+    if (id + 1) * ast_width() > len(ast) {
+        refuse(st, rule_size());
+        return 0 - 1;
+    }
+    let base = id * ast_width();
+    ast[base] = op;
+    ast[base + 1] = a;
+    ast[base + 2] = b;
+    ast[base + 3] = c;
+    ast[base + 4] = 0 - 1;
+    st[3] = id + 1;
+    return id;
+}
+
+// The code point whose UTF-8 starts at `p[i]`, and how many bytes it takes; (-1, 1) if the bytes
+// there are not well formed (shortest forms only, no surrogate, nothing past U+10FFFF).
+fn utf8_at[&p](p: &p [byte], i: int) -> [] (int, int) {
+    let c = byte_at(p, i);
+    if c < 0 {
+        return (0 - 1, 1);
+    }
+    if c < 128 {
+        return (c, 1);
+    }
+    var need = 0;
+    var cp = 0;
+    if c >= 194 && c <= 223 {
+        need = 1;
+        cp = c & 31;
+    } else if c >= 224 && c <= 239 {
+        need = 2;
+        cp = c & 15;
+    } else if c >= 240 && c <= 244 {
+        need = 3;
+        cp = c & 7;
+    } else {
+        return (0 - 1, 1);
+    }
+    var k = 1;
+    while k <= need {
+        let b = byte_at(p, i + k);
+        if b < 0 || b & 192 != 128 {
+            return (0 - 1, 1);
+        }
+        cp = cp * 64 + (b & 63);
+        k = k + 1;
+    }
+    if need == 2 && cp < 2048 || need == 3 && (cp < 65536 || cp > 1114111) || cp >= 55296 && cp <= 57343 {
+        return (0 - 1, 1);
+    }
+    return (cp, need + 1);
+}
+
+fn hex_digit(c: int) -> [] int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0 - 1;
+}
+
+// The value of the `n` hex digits at `p[i..i + n]`, or -1.
+fn hex_at[&p](p: &p [byte], i: int, n: int) -> [] int {
+    var v = 0;
+    var k = 0;
+    while k < n {
+        let d = hex_digit(byte_at(p, i + k));
+        if d < 0 {
+            return 0 - 1;
+        }
+        v = v * 16 + d;
+        k = k + 1;
+    }
+    return v;
+}
+
+fn is_syntax_char(c: int) -> [] bool {
+    // ^ $ \ . * + ? ( ) [ ] { } | /
+    return c == 94 || c == 36 || c == 92 || c == 46 || c == 42 || c == 43 || c == 63 || c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 124 || c == 47;
+}
+
+// The escape whose backslash is at the position: a code point (>= 0), or a class (-2 `\d`, -3
+// `\D`, -4 `\w`, -5 `\W`, -6 `\s`, -7 `\S`), or -1 with the refusal recorded. Moves past it.
+fn escape_value[&p, &s](p: &p [byte], st: &!s [int], in_class: bool) -> [] int {
+    let i = st[0] + 1;
+    let e = byte_at(p, i);
+    if e < 0 {
+        refuse(st, rule_syntax());
+        return 0 - 1;
+    }
+    st[0] = i + 1;
+    if e == 100 {
+        return 0 - 2;
+    }
+    if e == 68 {
+        return 0 - 3;
+    }
+    if e == 119 {
+        return 0 - 4;
+    }
+    if e == 87 {
+        return 0 - 5;
+    }
+    if e == 115 {
+        return 0 - 6;
+    }
+    if e == 83 {
+        return 0 - 7;
+    }
+    if e == 110 {
+        return 10;
+    }
+    if e == 116 {
+        return 9;
+    }
+    if e == 114 {
+        return 13;
+    }
+    if e == 102 {
+        return 12;
+    }
+    if e == 118 {
+        return 11;
+    }
+    if e == 48 {
+        let d = byte_at(p, st[0]);
+        if d >= 48 && d <= 57 {
+            refuse(st, rule_unsupported());
+            return 0 - 1;
+        }
+        return 0;
+    }
+    if e >= 49 && e <= 57 || e == 107 {
+        refuse(st, rule_backreference());
+        return 0 - 1;
+    }
+    if e == 98 && in_class {
+        return 8;
+    }
+    if e == 98 || e == 66 || e == 99 || e == 112 || e == 80 {
+        refuse(st, rule_unsupported());
+        return 0 - 1;
+    }
+    if e == 120 {
+        let v = hex_at(p, st[0], 2);
+        if v < 0 {
+            refuse(st, rule_syntax());
+            return 0 - 1;
+        }
+        st[0] = st[0] + 2;
+        return v;
+    }
+    if e == 117 {
+        if byte_at(p, st[0]) == 123 {
+            refuse(st, rule_unsupported());
+            return 0 - 1;
+        }
+        let h = hex_at(p, st[0], 4);
+        if h < 0 {
+            refuse(st, rule_syntax());
+            return 0 - 1;
+        }
+        st[0] = st[0] + 4;
+        if h >= 55296 && h <= 56319 {
+            let j = st[0];
+            let l = hex_at(p, j + 2, 4);
+            if byte_at(p, j) == 92 && byte_at(p, j + 1) == 117 && l >= 56320 && l <= 57343 {
+                st[0] = j + 6;
+                return 65536 + (h - 55296) * 1024 + (l - 56320);
+            }
+            refuse(st, rule_unsupported());
+            return 0 - 1;
+        }
+        if h >= 56320 && h <= 57343 {
+            refuse(st, rule_unsupported());
+            return 0 - 1;
+        }
+        return h;
+    }
+    if is_syntax_char(e) || e == 45 && in_class {
+        return e;
+    }
+    refuse(st, rule_syntax());
+    return 0 - 1;
+}
+
+fn tmp_add[&s, &t](st: &!s [int], tmp: &!t [int], lo: int, hi: int) -> [] int {
+    let n = st[5];
+    if (n + 1) * 2 > len(tmp) {
+        refuse(st, rule_size());
+        return 0;
+    }
+    tmp[n * 2] = lo;
+    tmp[n * 2 + 1] = hi;
+    st[5] = n + 1;
+    return 0;
+}
+
+// The ranges of `\d` (-2), `\w` (-4) and `\s` (-6), or of their complements (-3, -5, -7), as
+// ECMA-262 has them: `\d` and `\w` are ASCII, `\s` is its WhiteSpace and LineTerminator.
+fn tmp_add_class[&s, &t](st: &!s [int], tmp: &!t [int], code: int) -> [] int {
+    let top = max_code_point();
+    if code == 0 - 2 {
+        tmp_add(st, tmp, 48, 57);
+    } else if code == 0 - 3 {
+        tmp_add(st, tmp, 0, 47);
+        tmp_add(st, tmp, 58, top);
+    } else if code == 0 - 4 {
+        tmp_add(st, tmp, 48, 57);
+        tmp_add(st, tmp, 65, 90);
+        tmp_add(st, tmp, 95, 95);
+        tmp_add(st, tmp, 97, 122);
+    } else if code == 0 - 5 {
+        tmp_add(st, tmp, 0, 47);
+        tmp_add(st, tmp, 58, 64);
+        tmp_add(st, tmp, 91, 94);
+        tmp_add(st, tmp, 96, 96);
+        tmp_add(st, tmp, 123, top);
+    } else if code == 0 - 6 {
+        tmp_add(st, tmp, 9, 13);
+        tmp_add(st, tmp, 32, 32);
+        tmp_add(st, tmp, 160, 160);
+        tmp_add(st, tmp, 5760, 5760);
+        tmp_add(st, tmp, 8192, 8202);
+        tmp_add(st, tmp, 8232, 8233);
+        tmp_add(st, tmp, 8239, 8239);
+        tmp_add(st, tmp, 8287, 8287);
+        tmp_add(st, tmp, 12288, 12288);
+        tmp_add(st, tmp, 65279, 65279);
+    } else if code == 0 - 7 {
+        tmp_add(st, tmp, 0, 8);
+        tmp_add(st, tmp, 14, 31);
+        tmp_add(st, tmp, 33, 159);
+        tmp_add(st, tmp, 161, 5759);
+        tmp_add(st, tmp, 5761, 8191);
+        tmp_add(st, tmp, 8203, 8231);
+        tmp_add(st, tmp, 8234, 8238);
+        tmp_add(st, tmp, 8240, 8286);
+        tmp_add(st, tmp, 8288, 12287);
+        tmp_add(st, tmp, 12289, 65278);
+        tmp_add(st, tmp, 65280, top);
+    }
+    return 0;
+}
+
+// `.`: every code point but the line terminators U+000A, U+000D, U+2028 and U+2029.
+fn tmp_add_dot[&s, &t](st: &!s [int], tmp: &!t [int]) -> [] int {
+    tmp_add(st, tmp, 0, 9);
+    tmp_add(st, tmp, 11, 12);
+    tmp_add(st, tmp, 14, 8231);
+    tmp_add(st, tmp, 8234, max_code_point());
+    return 0;
+}
+
+// Make the ranges in `tmp` a set node: sorted, overlapping and adjacent ones merged, complemented
+// if `negate`, copied to `rg`. Empties `tmp`.
+fn set_of_tmp[&s, &a, &g, &t](st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int], negate: bool) -> [] int {
+    let n = st[5];
+    st[5] = 0;
+    // Insertion sort by the low end: a class has few ranges.
+    var i = 1;
+    while i < n {
+        let lo = tmp[i * 2];
+        let hi = tmp[i * 2 + 1];
+        var j = i - 1;
+        while j >= 0 && tmp[j * 2] > lo {
+            tmp[(j + 1) * 2] = tmp[j * 2];
+            tmp[(j + 1) * 2 + 1] = tmp[j * 2 + 1];
+            j = j - 1;
+        }
+        tmp[(j + 1) * 2] = lo;
+        tmp[(j + 1) * 2 + 1] = hi;
+        i = i + 1;
+    }
+    // Merge in place.
+    var m = 0;
+    i = 0;
+    while i < n {
+        let lo = tmp[i * 2];
+        let hi = tmp[i * 2 + 1];
+        if m > 0 && lo <= tmp[(m - 1) * 2 + 1] + 1 {
+            if hi > tmp[(m - 1) * 2 + 1] {
+                tmp[(m - 1) * 2 + 1] = hi;
+            }
+        } else {
+            tmp[m * 2] = lo;
+            tmp[m * 2 + 1] = hi;
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+    let first = st[4];
+    var count = 0;
+    if negate {
+        // The gaps between the ranges, and before the first and after the last.
+        var next = 0;
+        i = 0;
+        while i <= m {
+            var lo = next;
+            var hi = max_code_point();
+            if i < m {
+                hi = tmp[i * 2] - 1;
+                next = tmp[i * 2 + 1] + 1;
+            } else {
+                lo = next;
+            }
+            if lo <= hi {
+                if (first + count + 1) * 2 > len(rg) {
+                    refuse(st, rule_size());
+                } else {
+                    rg[(first + count) * 2] = lo;
+                    rg[(first + count) * 2 + 1] = hi;
+                    count = count + 1;
+                }
+            }
+            i = i + 1;
+        }
+    } else {
+        i = 0;
+        while i < m {
+            if (first + count + 1) * 2 > len(rg) {
+                refuse(st, rule_size());
+            } else {
+                rg[(first + count) * 2] = tmp[i * 2];
+                rg[(first + count) * 2 + 1] = tmp[i * 2 + 1];
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+    }
+    st[4] = first + count;
+    return new_ast(st, ast, op_set(), first, count, 0);
+}
+
+// One member of a class: a code point (>= 0), a class escape (<= -2), or -1 refused. Moves past it.
+fn class_atom[&p, &s](p: &p [byte], st: &!s [int]) -> [] int {
+    if peek(p, st) == 92 {
+        return escape_value(p, st, true);
+    }
+    let (cp, width) = utf8_at(p, st[0]);
+    if cp < 0 {
+        refuse(st, rule_syntax());
+        return 0 - 1;
+    }
+    st[0] = st[0] + width;
+    return cp;
+}
+
+// `[...]`, the position at the `[`.
+fn parse_class[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] int {
+    st[0] = st[0] + 1;
+    var negate = false;
+    if peek(p, st) == 94 {
+        negate = true;
+        st[0] = st[0] + 1;
+    }
+    // `[]` and `[^]` are ECMA-262 (nothing, everything), and a `]` there is a literal to Python's `re`:
+    // a text two engines read differently is not one this subset takes.
+    if peek(p, st) == 93 {
+        refuse(st, rule_unsupported());
+        return 0 - 1;
+    }
+    st[5] = 0;
+    var open = true;
+    while open && st[1] == 0 {
+        let c = peek(p, st);
+        if c < 0 {
+            refuse(st, rule_syntax());
+        } else if c == 93 {
+            st[0] = st[0] + 1;
+            open = false;
+        } else {
+            let lo = class_atom(p, st);
+            if st[1] == 0 {
+                if peek(p, st) == 45 && byte_at(p, st[0] + 1) >= 0 && byte_at(p, st[0] + 1) != 93 {
+                    st[0] = st[0] + 1;
+                    let hi = class_atom(p, st);
+                    if st[1] == 0 {
+                        if lo < 0 || hi < 0 || lo > hi {
+                            refuse(st, rule_syntax());
+                        } else {
+                            tmp_add(st, tmp, lo, hi);
+                        }
+                    }
+                } else if lo >= 0 {
+                    tmp_add(st, tmp, lo, lo);
+                } else {
+                    tmp_add_class(st, tmp, lo);
+                }
+            }
+        }
+    }
+    if st[1] != 0 {
+        return 0 - 1;
+    }
+    return set_of_tmp(st, ast, rg, tmp, negate);
+}
+
+fn is_quantifier(c: int) -> [] bool {
+    return c == 42 || c == 43 || c == 63 || c == 123;
+}
+
+// One atom: (its node, whether a quantifier may follow it).
+fn parse_atom[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] (int, bool) {
+    let c = peek(p, st);
+    if c == 40 {
+        st[0] = st[0] + 1;
+        if peek(p, st) == 63 {
+            let q = byte_at(p, st[0] + 1);
+            let r = byte_at(p, st[0] + 2);
+            if q == 58 {
+                st[0] = st[0] + 2;
+            } else if q == 61 || q == 33 || q == 60 && (r == 61 || r == 33) {
+                refuse(st, rule_lookaround());
+            } else {
+                refuse(st, rule_unsupported());
+            }
+        }
+        if st[1] != 0 {
+            return (0 - 1, false);
+        }
+        st[2] = st[2] + 1;
+        if st[2] > max_depth() {
+            refuse(st, rule_size());
+            return (0 - 1, false);
+        }
+        let inner = parse_alt(p, st, ast, rg, tmp);
+        st[2] = st[2] - 1;
+        if st[1] == 0 {
+            if peek(p, st) == 41 {
+                st[0] = st[0] + 1;
+            } else {
+                refuse(st, rule_syntax());
+            }
+        }
+        return (inner, true);
+    }
+    if c == 91 {
+        return (parse_class(p, st, ast, rg, tmp), true);
+    }
+    if c == 46 {
+        st[0] = st[0] + 1;
+        st[5] = 0;
+        tmp_add_dot(st, tmp);
+        return (set_of_tmp(st, ast, rg, tmp, false), true);
+    }
+    if c == 94 {
+        st[0] = st[0] + 1;
+        return (new_ast(st, ast, op_bol(), 0, 0, 0), false);
+    }
+    if c == 36 {
+        st[0] = st[0] + 1;
+        return (new_ast(st, ast, op_eol(), 0, 0, 0), false);
+    }
+    if c == 92 {
+        let v = escape_value(p, st, false);
+        if st[1] != 0 {
+            return (0 - 1, false);
+        }
+        st[5] = 0;
+        if v >= 0 {
+            tmp_add(st, tmp, v, v);
+        } else {
+            tmp_add_class(st, tmp, v);
+        }
+        return (set_of_tmp(st, ast, rg, tmp, false), true);
+    }
+    // A quantifier with nothing to repeat, and a `]` or `}` outside what it closes.
+    if is_quantifier(c) || c == 93 || c == 125 {
+        refuse(st, rule_syntax());
+        return (0 - 1, false);
+    }
+    let (cp, width) = utf8_at(p, st[0]);
+    if cp < 0 {
+        refuse(st, rule_syntax());
+        return (0 - 1, false);
+    }
+    st[0] = st[0] + width;
+    st[5] = 0;
+    tmp_add(st, tmp, cp, cp);
+    return (set_of_tmp(st, ast, rg, tmp, false), true);
+}
+
+// Decimal digits at the position (at least one), capped past `max_count()` so nothing overflows;
+// -1 if there is none.
+fn count_at[&p, &s](p: &p [byte], st: &!s [int]) -> [] int {
+    var n = 0 - 1;
+    var c = peek(p, st);
+    while c >= 48 && c <= 57 {
+        if n < 0 {
+            n = 0;
+        }
+        if n <= max_count() {
+            n = n * 10 + (c - 48);
+        }
+        st[0] = st[0] + 1;
+        c = peek(p, st);
+    }
+    return n;
+}
+
+// An atom and the quantifier after it, if any.
+fn parse_quantified[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] int {
+    let (atom, can) = parse_atom(p, st, ast, rg, tmp);
+    if st[1] != 0 || !is_quantifier(peek(p, st)) {
+        return atom;
+    }
+    if !can {
+        refuse(st, rule_syntax());
+        return 0 - 1;
+    }
+    let c = peek(p, st);
+    var lo = 0;
+    var hi = 0 - 1;
+    st[0] = st[0] + 1;
+    if c == 43 {
+        lo = 1;
+    } else if c == 63 {
+        hi = 1;
+    } else if c == 123 {
+        lo = count_at(p, st);
+        if lo < 0 {
+            refuse(st, rule_syntax());
+        } else if peek(p, st) == 125 {
+            hi = lo;
+            st[0] = st[0] + 1;
+        } else if peek(p, st) == 44 {
+            st[0] = st[0] + 1;
+            if peek(p, st) == 125 {
+                st[0] = st[0] + 1;
+            } else {
+                hi = count_at(p, st);
+                if hi < 0 || peek(p, st) != 125 {
+                    refuse(st, rule_syntax());
+                } else {
+                    st[0] = st[0] + 1;
+                    if hi < lo {
+                        refuse(st, rule_syntax());
+                    }
+                }
+            }
+        } else {
+            refuse(st, rule_syntax());
+        }
+        if lo > max_count() || hi > max_count() {
+            refuse(st, rule_size());
+        }
+    }
+    if st[1] != 0 {
+        return 0 - 1;
+    }
+    // Lazy is the same set of texts.
+    if peek(p, st) == 63 {
+        st[0] = st[0] + 1;
+    }
+    // A quantifier after this one (`a**`, `a{2}{3}`, a syntax error in ECMA-262) is refused by
+    // `parse_atom`, as a quantifier with nothing to repeat.
+    return new_ast(st, ast, op_rep(), atom, lo, hi);
+}
+
+// Atoms up to a `|`, a `)` or the end.
+fn parse_seq[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] int {
+    let seq = new_ast(st, ast, op_seq(), 0 - 1, 0, 0);
+    var head = 0 - 1;
+    var c = peek(p, st);
+    while st[1] == 0 && c >= 0 && c != 124 && c != 41 {
+        let n = parse_quantified(p, st, ast, rg, tmp);
+        if n >= 0 {
+            ast[n * ast_width() + 4] = head;
+            head = n;
+        }
+        c = peek(p, st);
+    }
+    if seq >= 0 {
+        ast[seq * ast_width() + 1] = head;
+    }
+    return seq;
+}
+
+fn parse_alt[&p, &s, &a, &g, &t](p: &p [byte], st: &!s [int], ast: &!a [int], rg: &!g [int], tmp: &!t [int]) -> [] int {
+    let first = parse_seq(p, st, ast, rg, tmp);
+    if st[1] != 0 || peek(p, st) != 124 {
+        return first;
+    }
+    let alt = new_ast(st, ast, op_alt(), 0 - 1, 0, 0);
+    var head = first;
+    while st[1] == 0 && peek(p, st) == 124 {
+        st[0] = st[0] + 1;
+        let n = parse_seq(p, st, ast, rg, tmp);
+        if n >= 0 {
+            ast[n * ast_width() + 4] = head;
+            head = n;
+        }
+    }
+    if alt >= 0 {
+        ast[alt * ast_width() + 1] = head;
+    }
+    return alt;
+}
+
+// ---------------------------------------------------------------------
+// Compiling: the tree to a Thompson NFA
+// ---------------------------------------------------------------------
+//
+// A state is three ints: what it is, and two successors. A character state: (its set node, next);
+// a split: (one, the other); `^` and `$`: (0, next); the match: nothing. Built from the end: each
+// node is compiled with the state that follows it already made.
+
+fn nfa_width() -> [] int {
+    return 3;
+}
+
+fn st_char() -> [] int {
+    return 1;
+}
+
+fn st_split() -> [] int {
+    return 2;
+}
+
+fn st_bol() -> [] int {
+    return 3;
+}
+
+fn st_eol() -> [] int {
+    return 4;
+}
+
+fn st_match() -> [] int {
+    return 5;
+}
+
+fn new_state[&s, &n](st: &!s [int], nfa: &!n [int], op: int, x: int, y: int) -> [] int {
+    let id = st[6];
+    if (id + 1) * nfa_width() > len(nfa) {
+        refuse(st, rule_size());
+        return 0 - 1;
+    }
+    nfa[id * nfa_width()] = op;
+    nfa[id * nfa_width() + 1] = x;
+    nfa[id * nfa_width() + 2] = y;
+    st[6] = id + 1;
+    return id;
+}
+
+// The first state of `node`, whose matches continue at `out`. Every loop stops at the first
+// refusal, so a `{1000}` inside a `{1000}` that is too large costs one refusal, not a million calls.
+fn compile_node[&s, &a, &n](st: &!s [int], ast: &a [int], nfa: &!n [int], node: int, out: int) -> [] int {
+    if st[1] != 0 || node < 0 {
+        return out;
+    }
+    // A repetition of something that makes no state (`(?:){1000}`) makes no state either: the cap
+    // on states does not bound the calls, so they are counted.
+    st[8] = st[8] + 1;
+    if st[8] > max_steps() {
+        refuse(st, rule_size());
+        return out;
+    }
+    let base = node * ast_width();
+    let op = ast[base];
+    if op == op_set() {
+        return new_state(st, nfa, st_char(), node, out);
+    }
+    if op == op_bol() {
+        return new_state(st, nfa, st_bol(), 0, out);
+    }
+    if op == op_eol() {
+        return new_state(st, nfa, st_eol(), 0, out);
+    }
+    if op == op_seq() {
+        var s = out;
+        var c = ast[base + 1];
+        while c >= 0 && st[1] == 0 {
+            s = compile_node(st, ast, nfa, c, s);
+            c = ast[c * ast_width() + 4];
+        }
+        return s;
+    }
+    if op == op_alt() {
+        var c = ast[base + 1];
+        var s = compile_node(st, ast, nfa, c, out);
+        c = ast[c * ast_width() + 4];
+        while c >= 0 && st[1] == 0 {
+            let other = compile_node(st, ast, nfa, c, out);
+            s = new_state(st, nfa, st_split(), other, s);
+            c = ast[c * ast_width() + 4];
+        }
+        return s;
+    }
+    // A repetition: `min` copies, then either a loop or `max - min` optional copies.
+    let child = ast[base + 1];
+    let lo = ast[base + 2];
+    let hi = ast[base + 3];
+    var s = out;
+    if hi < 0 {
+        let again = new_state(st, nfa, st_split(), 0 - 1, out);
+        let body = compile_node(st, ast, nfa, child, again);
+        if again >= 0 && st[1] == 0 {
+            nfa[again * nfa_width() + 1] = body;
+        }
+        s = again;
+    } else {
+        var k = 0;
+        while k < hi - lo && st[1] == 0 {
+            let once = compile_node(st, ast, nfa, child, s);
+            s = new_state(st, nfa, st_split(), once, out);
+            k = k + 1;
+        }
+    }
+    var k = 0;
+    while k < lo && st[1] == 0 {
+        s = compile_node(st, ast, nfa, child, s);
+        k = k + 1;
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------
+// The DFA: subset construction over intervals of code points
+// ---------------------------------------------------------------------
+//
+// The code points are cut into intervals at every end of every range the pattern names, so that
+// within an interval every set says the same thing; `cuts` holds the first code point of each
+// (the first is 0). A DFA state is the set of NFA states the text so far can be in, closed over
+// the moves that read nothing; as the search is unanchored, every step adds the start's closure
+// again. A state that holds the match accepts at once (and is not left); one whose closure over
+// `$` does accepts at the end of the text. `^` holds only in the first state, which is never
+// shared with a later one.
+
+fn bit_get[&b](b: &b [int], off: int, i: int) -> [] bool {
+    return b[off + i / word_bits()] >> i % word_bits() & 1 == 1;
+}
+
+fn bit_set[&b](b: &!b [int], off: int, i: int) -> [] int {
+    let w = off + i / word_bits();
+    b[w] = b[w] | 1 << i % word_bits();
+    return 0;
+}
+
+// Add the cut `at` to the sorted, distinct `cuts[0..st[7]]`.
+fn add_cut[&s, &c](st: &!s [int], cuts: &!c [int], at: int) -> [] int {
+    let n = st[7];
+    var i = 0;
+    while i < n && cuts[i] < at {
+        i = i + 1;
+    }
+    if i < n && cuts[i] == at {
+        return 0;
+    }
+    if n >= len(cuts) {
+        refuse(st, rule_size());
+        return 0;
+    }
+    var j = n;
+    while j > i {
+        cuts[j] = cuts[j - 1];
+        j = j - 1;
+    }
+    cuts[i] = at;
+    st[7] = n + 1;
+    return 0;
+}
+
+// Whether the set node `set` holds the code point `cp` (its ranges are sorted and apart).
+fn set_holds[&a, &g](ast: &a [int], rg: &g [int], set: int, cp: int) -> [] bool {
+    var lo = ast[set * ast_width() + 1];
+    var hi = lo + ast[set * ast_width() + 2] - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if cp < rg[mid * 2] {
+            hi = mid - 1;
+        } else if cp > rg[mid * 2 + 1] {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Close the set at `b[from..]` over the moves that read nothing into `b[to..]` (`^` only if
+// `bol`, `$` only if `eol`). `b[stack..]` is room for one entry per NFA state.
+fn closure[&n, &b](nfa: &n [int], count: int, words: int, b: &!b [int], from: int, to: int, stack: int, bol: bool, eol: bool) -> [] int {
+    var w = 0;
+    while w < words {
+        b[to + w] = 0;
+        w = w + 1;
+    }
+    var top = 0;
+    var i = 0;
+    while i < count {
+        if bit_get(b, from, i) && !bit_get(b, to, i) {
+            bit_set(b, to, i);
+            b[stack + top] = i;
+            top = top + 1;
+        }
+        i = i + 1;
+    }
+    while top > 0 {
+        top = top - 1;
+        let s = b[stack + top];
+        let op = nfa[s * nfa_width()];
+        var x = 0 - 1;
+        var y = 0 - 1;
+        if op == st_split() {
+            x = nfa[s * nfa_width() + 1];
+            y = nfa[s * nfa_width() + 2];
+        } else if op == st_bol() && bol || op == st_eol() && eol {
+            y = nfa[s * nfa_width() + 2];
+        }
+        if x >= 0 && !bit_get(b, to, x) {
+            bit_set(b, to, x);
+            b[stack + top] = x;
+            top = top + 1;
+        }
+        if y >= 0 && !bit_get(b, to, y) {
+            bit_set(b, to, y);
+            b[stack + top] = y;
+            top = top + 1;
+        }
+    }
+    return 0;
+}
+
+// Build the DFA for the NFA whose start is `start` and match `accept`, and append it to `out` after
+// a header: the pattern's place in the text pool, the number of intervals K and of states D, the K
+// cuts, then per state its flags (1 accepts now, 2 accepts at the end) and its K successors.
+fn build_dfa[&h, &s, &a, &g, &n](heap: &!h Heap, out: vec.Vec[int], st: &!s [int], ast: &a [int], rg: &g [int], nfa: &n [int], start: int, accept: int, text_off: int, text_len: int) -> [heap] vec.Vec[int] {
+    let count = st[6];
+    // The cuts: 0 and both ends of every range of every set a character state reads.
+    let cuts_box = box_slice(heap, max_intervals(), 0);
+    var o = out;
+    borrow mut cuts_box as &!cw in {
+        let cuts = contents(cw);
+        st[7] = 0;
+        add_cut(st, cuts, 0);
+        var i = 0;
+        while i < count && st[1] == 0 {
+            if nfa[i * nfa_width()] == st_char() {
+                let set = nfa[i * nfa_width() + 1];
+                let first = ast[set * ast_width() + 1];
+                var r = 0;
+                while r < ast[set * ast_width() + 2] && st[1] == 0 {
+                    add_cut(st, cuts, rg[(first + r) * 2]);
+                    let after = rg[(first + r) * 2 + 1] + 1;
+                    if after <= max_code_point() {
+                        add_cut(st, cuts, after);
+                    }
+                    r = r + 1;
+                }
+            }
+            i = i + 1;
+        }
+        let k = st[7];
+        let words = (count + word_bits() - 1) / word_bits();
+        // The work room: which interval each character state takes, the states' sets, their
+        // successors and flags, and four bit sets and a stack for `closure`.
+        let mem_at = 0;
+        let sets_at = mem_at + count * k;
+        let next_at = sets_at + max_dfa() * words;
+        let flags_at = next_at + max_dfa() * k;
+        let seed_at = flags_at + max_dfa();
+        let clo_at = seed_at + words;
+        let restart_at = clo_at + words;
+        let scratch_at = restart_at + words;
+        let stack_at = scratch_at + words;
+        let room = box_slice(heap, stack_at + count + 1, 0);
+        borrow mut room as &!rw in {
+            let b = contents(rw);
+            if st[1] == 0 {
+                i = 0;
+                while i < count {
+                    if nfa[i * nfa_width()] == st_char() {
+                        var c = 0;
+                        while c < k {
+                            if set_holds(ast, rg, nfa[i * nfa_width() + 1], cuts[c]) {
+                                b[mem_at + i * k + c] = 1;
+                            }
+                            c = c + 1;
+                        }
+                    }
+                    i = i + 1;
+                }
+                bit_set(b, seed_at, start);
+                closure(nfa, count, words, b, seed_at, sets_at, stack_at, true, false);
+                closure(nfa, count, words, b, seed_at, restart_at, stack_at, false, false);
+            }
+            var d = 0;
+            var states = 1;
+            while d < states && st[1] == 0 {
+                let here = sets_at + d * words;
+                let now = bit_get(b, here, accept);
+                var flags = 0;
+                if now {
+                    flags = 1;
+                }
+                closure(nfa, count, words, b, here, clo_at, stack_at, d == 0, true);
+                if bit_get(b, clo_at, accept) {
+                    flags = flags | 2;
+                }
+                b[flags_at + d] = flags;
+                var c = 0;
+                while c < k && st[1] == 0 {
+                    var target = d;
+                    if !now {
+                        var w = 0;
+                        while w < words {
+                            b[scratch_at + w] = 0;
+                            w = w + 1;
+                        }
+                        i = 0;
+                        while i < count {
+                            if b[mem_at + i * k + c] == 1 && bit_get(b, here, i) {
+                                bit_set(b, scratch_at, nfa[i * nfa_width() + 2]);
+                            }
+                            i = i + 1;
+                        }
+                        closure(nfa, count, words, b, scratch_at, clo_at, stack_at, false, false);
+                        w = 0;
+                        while w < words {
+                            b[clo_at + w] = b[clo_at + w] | b[restart_at + w];
+                            w = w + 1;
+                        }
+                        // The same set as a state after the first, or a new state.
+                        target = 0 - 1;
+                        var e = 1;
+                        while e < states && target < 0 {
+                            var same = true;
+                            w = 0;
+                            while w < words && same {
+                                same = b[sets_at + e * words + w] == b[clo_at + w];
+                                w = w + 1;
+                            }
+                            if same {
+                                target = e;
+                            }
+                            e = e + 1;
+                        }
+                        if target < 0 {
+                            if states >= max_dfa() {
+                                refuse(st, rule_size());
+                            } else {
+                                w = 0;
+                                while w < words {
+                                    b[sets_at + states * words + w] = b[clo_at + w];
+                                    w = w + 1;
+                                }
+                                target = states;
+                                states = states + 1;
+                            }
+                        }
+                    }
+                    b[next_at + d * k + c] = target;
+                    c = c + 1;
+                }
+                d = d + 1;
+            }
+            if st[1] == 0 {
+                o = vec.push(heap, o, text_off);
+                o = vec.push(heap, o, text_len);
+                o = vec.push(heap, o, k);
+                o = vec.push(heap, o, states);
+                var c = 0;
+                while c < k {
+                    o = vec.push(heap, o, cuts[c]);
+                    c = c + 1;
+                }
+                d = 0;
+                while d < states {
+                    o = vec.push(heap, o, b[flags_at + d]);
+                    c = 0;
+                    while c < k {
+                        o = vec.push(heap, o, b[next_at + d * k + c]);
+                        c = c + 1;
+                    }
+                    d = d + 1;
+                }
+            }
+        }
+        unbox_slice(heap, room);
+    }
+    unbox_slice(heap, cuts_box);
+    return o;
+}
+
+// Compile `pattern` and append its DFA to `out` (nothing is appended if it is refused). Answers
+// the vector and 0, or the refusal's code.
+fn compile_pattern[&h, &p](heap: &!h Heap, out: vec.Vec[int], pattern: &p [byte], text_off: int) -> [heap] (vec.Vec[int], int) {
+    if len(pattern) > max_pattern_bytes() {
+        return (out, rule_size());
+    }
+    let n = len(pattern);
+    let st_box = box_slice(heap, 16, 0);
+    let ast_box = box_slice(heap, ast_width() * (3 * n + 8), 0);
+    let rg_box = box_slice(heap, 2 * (8 * n + 16), 0);
+    let tmp_box = box_slice(heap, 2 * (8 * n + 16), 0);
+    let nfa_box = box_slice(heap, nfa_width() * max_states(), 0);
+    var o = out;
+    var code = 0;
+    borrow mut st_box as &!sw in {
+        let st = contents(sw);
+        borrow mut ast_box as &!aw in {
+            let ast = contents(aw);
+            borrow mut rg_box as &!gw in {
+                let rg = contents(gw);
+                borrow mut nfa_box as &!nw in {
+                    let nfa = contents(nw);
+                    var root = 0 - 1;
+                    borrow mut tmp_box as &!tw in {
+                        root = parse_alt(pattern, st, ast, rg, contents(tw));
+                    }
+                    // A `)` with no `(`: the parse stops at it.
+                    if st[1] == 0 && st[0] < n {
+                        refuse(st, rule_syntax());
+                    }
+                    let accept = new_state(st, nfa, st_match(), 0, 0);
+                    let start = compile_node(st, ast, nfa, root, accept);
+                    if st[1] == 0 {
+                        o = build_dfa(heap, o, st, ast, rg, nfa, start, accept, text_off, n);
+                    }
+                    code = st[1];
+                }
+            }
+        }
+    }
+    unbox_slice(heap, nfa_box);
+    unbox_slice(heap, tmp_box);
+    unbox_slice(heap, rg_box);
+    unbox_slice(heap, ast_box);
+    unbox_slice(heap, st_box);
+    return (o, code);
+}
+
+// ---------------------------------------------------------------------
+// Declaring
+// ---------------------------------------------------------------------
+
+// Whether `add_pattern(heap, s, node, pattern)` would take the pattern: 0, or the code of what is
+// wrong (`rule` names it): `node` is not a node (`schema.node`), not a string (`schema.pattern.kind`)
+// or already has a pattern (`schema.pattern.twice`); or the pattern is outside the subset this file
+// describes (`syntax`, `backreference`, `lookaround`, `unsupported`), or makes a DFA past the limits
+// (`size`). A program whose patterns come from its configuration asks this first.
+pub fn pattern_take[&h, &s, &p](heap: &!h Heap, s: &s Schema, node: int, pattern: &p [byte]) -> [heap] int {
+    if node < 0 || node >= node_count(s) {
+        return rule_node();
+    }
+    if node_at(s, node, 0) != kind_string() {
+        return rule_kind();
+    }
+    if node_at(s, node, 7) > 0 {
+        return rule_twice();
+    }
+    let (v, code) = compile_pattern(heap, vec.empty(heap, 8, 0), pattern, 0);
+    vec.drop(heap, v);
+    return code;
+}
+
+// The string node matches `pattern` (JSON Schema's `pattern`: an ECMA-262 regular expression,
+// unanchored), or is refused with the error `pattern`. Traps on a pattern `pattern_take` refuses:
+// the program's mistake, found when the schema is declared (at start-up), as a refused declaration
+// is in `cancho-web`. The JSON Schema for the node carries the pattern as it was given.
+pub fn add_pattern[&h, &p](heap: &!h Heap, s: Schema, node: int, pattern: &p [byte]) -> [heap] Schema {
+    var sc = s;
+    var take = 0;
+    borrow sc as &sr in {
+        if node < 0 || node >= node_count(sr) {
+            take = rule_node();
+        } else if node_at(sr, node, 0) != kind_string() {
+            take = rule_kind();
+        } else if node_at(sr, node, 7) > 0 {
+            take = rule_twice();
+        }
+    }
+    if take != 0 {
+        trap();
+    }
+    let Schema { nodes, fields, members, text, pats } = sc;
+    var t = text;
+    var at = 0;
+    borrow t as &tr in {
+        at = buffer.size(tr);
+    }
+    t = buffer.append(heap, t, pattern);
+    var pv = pats;
+    var place = 0;
+    borrow pv as &pr in {
+        place = vec.size(pr);
+    }
+    let (p2, code) = compile_pattern(heap, pv, pattern, at);
+    if code != 0 {
+        trap();
+    }
+    var n = nodes;
+    borrow mut n as &!w in {
+        vec.set(w, node * node_width() + 7, place + 1);
+    }
+    return Schema { nodes: n, fields: fields, members: members, text: t, pats: p2 };
+}
+
+// ---------------------------------------------------------------------
+// Matching
+// ---------------------------------------------------------------------
+
+// The pattern text of the program at `at` in `s.pats`.
+fn pattern_text[&s](s: &s Schema, at: int) -> [] &s [byte] {
+    let off = vec.get(s.pats, at);
+    let n = vec.get(s.pats, at + 1);
+    return buffer.bytes(s.text)[off..off + n];
+}
+
+// One step of the DFA at `at` from `state` on the code point `cp`.
+fn dfa_step[&s](s: &s Schema, at: int, state: int, cp: int) -> [] int {
+    let k = vec.get(s.pats, at + 2);
+    let cuts = at + 4;
+    // The last interval whose first code point is at most `cp` (the first is 0).
+    var lo = 0;
+    var hi = k - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if vec.get(s.pats, cuts + mid) <= cp {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return vec.get(s.pats, cuts + k + state * (k + 1) + 1 + lo);
+}
+
+fn dfa_flags[&s](s: &s Schema, at: int, state: int) -> [] int {
+    let k = vec.get(s.pats, at + 2);
+    return vec.get(s.pats, at + 4 + k + state * (k + 1));
+}
+
+// The code point of the JSON string text `raw` (between the quotes, escapes and all, already
+// checked by `std.json`) at `i`, and where the next one starts.
+fn json_point[&r](raw: &r [byte], i: int) -> [] (int, int) {
+    let c = int_of(raw[i]);
+    if c == 92 && i + 1 < len(raw) {
+        let e = int_of(raw[i + 1]);
+        if e == 117 {
+            let h = hex4(raw, i + 2);
+            if h >= 55296 && h <= 56319 {
+                let l = hex4(raw, i + 8);
+                if l >= 56320 && l <= 57343 {
+                    return (65536 + (h - 55296) * 1024 + (l - 56320), i + 12);
+                }
+            }
+            return (h, i + 6);
+        }
+        if e == 110 {
+            return (10, i + 2);
+        }
+        if e == 116 {
+            return (9, i + 2);
+        }
+        if e == 114 {
+            return (13, i + 2);
+        }
+        if e == 98 {
+            return (8, i + 2);
+        }
+        if e == 102 {
+            return (12, i + 2);
+        }
+        // `\"`, `\\` and `\/` are the character itself.
+        return (e, i + 2);
+    }
+    let (cp, width) = utf8_at(raw, i);
+    if cp < 0 {
+        return (c, i + 1);
+    }
+    return (cp, i + width);
+}
+
+// Whether the pattern at `at` matches somewhere in `raw`: a JSON string's text if `escaped`, else
+// well-formed UTF-8 (`check_text` has checked it).
+fn pattern_matches[&s, &r](s: &s Schema, at: int, raw: &r [byte], escaped: bool) -> [] bool {
+    var state = 0;
+    var done = dfa_flags(s, at, 0) & 1 == 1;
+    var i = 0;
+    while i < len(raw) && !done {
+        var cp = 0;
+        var next = 0;
+        if escaped {
+            let (a, b) = json_point(raw, i);
+            cp = a;
+            next = b;
+        } else {
+            let (a, b) = utf8_at(raw, i);
+            cp = a;
+            next = i + b;
+        }
+        state = dfa_step(s, at, state, cp);
+        done = dfa_flags(s, at, state) & 1 == 1;
+        i = next;
+    }
+    return done || dfa_flags(s, at, state) & 2 == 2;
+}

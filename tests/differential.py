@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential test: `schema.validate` against an independent implementation.
+r"""Differential test: `schema.validate` against an independent implementation.
 
     python3 tests/differential.py [--cases N] [--seed S] [--cancho PATH]
 
@@ -18,7 +18,12 @@ wrong decision hides (`docs/design.md` §11, §12), so each bend is listed:
   * an integer is a JSON integer as JSON Schema has it (`1.0` is one), and one
     outside int64 is an error of its own, `range` (the reference's `integer` type
     is redefined to add the int64 bound);
-  * the first of a duplicate key wins; documents here have no duplicates.
+  * the first of a duplicate key wins; documents here have no duplicates;
+  * `pattern` is ECMA-262's, read on code points (`docs/design.md` §15); the reference
+    is Python's `re`, run with `re.ASCII` so that `\d` and `\w` are ASCII as they are
+    in ECMA-262. Where the two still differ (`\s` on U+00A0 and the other Unicode
+    spaces, `.` and `$` at a line terminator) the alphabets here hold none of the
+    characters concerned; the unit tests hold the ECMA-262 meaning there.
 
 Exits 0 if every case agrees, 1 and prints the first disagreements otherwise.
 """
@@ -26,6 +31,7 @@ import argparse
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,7 +40,8 @@ import jsonschema
 from jsonschema import Draft202012Validator, validators
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "..", "src", "schema.cho")
+SRCS = [os.path.join(HERE, "..", "src", f) for f in ("schema.cho", "pattern.cho")]
+NUL_PATTERN = "^[^\\u0000]*$"
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1
 
 KEYS = ["a", "b", "name", "n", "x y", "a/b", "c~d", "é", "", "k1", "k2", "tags"]
@@ -48,7 +55,7 @@ class Gen:
 
     def schema(self, depth=0):
         r = self.rng
-        kinds = ["bool", "int", "number", "str", "choice", "any"]
+        kinds = ["bool", "int", "number", "str", "str", "choice", "any"]
         if depth < 3:
             kinds += ["array", "object", "object"]
         kind = r.choice(kinds)
@@ -65,6 +72,8 @@ class Gen:
             s["min"], s["max"] = lo, hi
             # a node that refuses U+0000 (a store that cannot hold it): `pattern` in JSON Schema
             s["nul"] = r.random() < 0.35
+            # a declared `pattern`, as a tree (to make texts that match it) and as text
+            s["pattern"] = Pattern(r).alt(0) if r.random() < 0.5 else None
         elif kind == "choice":
             s["values"] = r.sample(WORDS, r.randint(1, 3))
         elif kind == "array":
@@ -99,8 +108,13 @@ def json_schema(s):
             out["minLength"] = s["min"]
         if s["max"] is not None:
             out["maxLength"] = s["max"]
-        if s.get("nul"):
-            out["pattern"] = "^[^\\u0000]*$"
+        if s.get("pattern") is not None:
+            out["pattern"] = render(s["pattern"])
+            # one `pattern` per schema object: the U+0000 rule goes in an `allOf`
+            if s.get("nul"):
+                out["allOf"] = [{"pattern": NUL_PATTERN}]
+        elif s.get("nul"):
+            out["pattern"] = NUL_PATTERN
     elif k == "choice":
         # A nullable choice accepts `null` (`docs/design.md` §3); JSON Schema's
         # `enum` applies to every type, so null has to be one of the members.
@@ -119,6 +133,130 @@ def json_schema(s):
         if s["strict"]:
             out["additionalProperties"] = False
     return out
+
+
+# -------------------------------------------------------------------- patterns
+# Random patterns in the subset `docs/design.md` §15 takes, as trees, and texts made
+# from a tree (which match it, unless an anchor in the middle says otherwise).
+PAT_LETTERS = "abcxyz09_- éñ日😀"
+PAT_META = set("^$\\.*+?()[]{}|/")
+
+
+class Pattern:
+    def __init__(self, rng):
+        self.r = rng
+
+    def atom(self, d):
+        r = self.r
+        k = r.random()
+        if k < 0.45:
+            return ("lit", r.choice(PAT_LETTERS + ".+*"))
+        if k < 0.55:
+            return ("dot",)
+        if k < 0.7:
+            items = []
+            for _ in range(r.randint(1, 3)):
+                if r.random() < 0.4:
+                    items.append(tuple(sorted(r.sample("abcxyz0123", 2))))
+                elif r.random() < 0.2:
+                    items.append(r.choice(["\\d", "\\w", "\\s"]))
+                else:
+                    c = r.choice(PAT_LETTERS + "-]^")
+                    items.append((c, c))
+            return ("cls", r.random() < 0.3, items)
+        if k < 0.8:
+            return ("esc", r.choice(["\\d", "\\D", "\\w", "\\W", "\\s", "\\S"]))
+        if d < 2:
+            return ("grp", r.random() < 0.5, self.alt(d + 1))
+        return ("lit", r.choice(PAT_LETTERS))
+
+    def quantified(self, d):
+        r = self.r
+        a = self.atom(d)
+        if r.random() < 0.6:
+            return a
+        n = r.randint(0, 3)
+        return ("rep", a, r.choice(["*", "+", "?", "{n}", "{n,}", "{n,m}"]), n, n + r.randint(0, 2), r.random() < 0.15)
+
+    def seq(self, d):
+        r = self.r
+        items = [self.quantified(d) for _ in range(r.randint(0, 4))]
+        if r.random() < 0.25:
+            items.insert(0, ("bol",))
+        if r.random() < 0.25:
+            items.append(("eol",))
+        if r.random() < 0.03:
+            items.insert(r.randint(0, len(items)), r.choice([("bol",), ("eol",)]))
+        return ("seq", items)
+
+    def alt(self, d):
+        n = 1 if self.r.random() < 0.7 else self.r.randint(2, 3)
+        return ("alt", [self.seq(d) for _ in range(n)])
+
+
+def render(n):
+    t = n[0]
+    if t == "lit":
+        return "\\" + n[1] if n[1] in PAT_META else n[1]
+    if t == "dot":
+        return "."
+    if t == "esc":
+        return n[1]
+    if t == "bol":
+        return "^"
+    if t == "eol":
+        return "$"
+    if t == "cls":
+        out = "[" + ("^" if n[1] else "")
+        for it in n[2]:
+            if isinstance(it, str):
+                out += it
+            else:
+                a, b = ["\\" + c if c in "]\\^-" else c for c in it]
+                out += a if it[0] == it[1] else a + "-" + b
+        return out + "]"
+    if t == "grp":
+        return "(" + ("?:" if n[1] else "") + render(n[2]) + ")"
+    if t == "rep":
+        q = n[2].replace("n", str(n[3]), 1).replace("m", str(n[4]))
+        return render(n[1]) + q + ("?" if n[5] else "")
+    if t == "seq":
+        return "".join(render(x) for x in n[1])
+    return "|".join(render(x) for x in n[1])
+
+
+def sample(r, n):
+    t = n[0]
+    if t == "lit":
+        return n[1]
+    if t == "dot":
+        return r.choice("ab日 ")
+    if t == "esc":
+        return {"\\d": "5", "\\D": "q", "\\w": "w", "\\W": "-", "\\s": " ", "\\S": "s"}[n[1]]
+    if t in ("bol", "eol"):
+        return ""
+    if t == "cls":
+        return r.choice(PAT_LETTERS)
+    if t == "grp":
+        return sample(r, n[2])
+    if t == "rep":
+        k = {"*": r.randint(0, 3), "+": r.randint(1, 3), "?": r.randint(0, 1), "{n}": n[3],
+             "{n,}": n[3] + r.randint(0, 2), "{n,m}": r.randint(n[3], n[4])}[n[2]]
+        return "".join(sample(r, n[1]) for _ in range(k))
+    if t == "seq":
+        return "".join(sample(r, x) for x in n[1])
+    return sample(r, r.choice(n[1]))
+
+
+def patterns_of(s):
+    """Every pattern tree in the schema `s`."""
+    if s["kind"] == "str" and s.get("pattern") is not None:
+        yield s
+    if s["kind"] == "array":
+        yield from patterns_of(s["item"])
+    if s["kind"] == "object":
+        for _, sub, _ in s["fields"]:
+            yield from patterns_of(sub)
 
 
 # ------------------------------------------------------------------- documents
@@ -153,6 +291,8 @@ def valid_value(r, s):
         lo = s["min"] or 0
         hi = s["max"] if s["max"] is not None else lo + 6
         text = ascii_str(r, *r.choice([(lo, lo), (hi, hi), (lo, hi)]))
+        if s.get("pattern") is not None and r.random() < 0.7:
+            text = sample(r, s["pattern"])
         if r.random() < 0.2:
             # U+0000 (written `\u0000` by json.dumps): an error where the node refuses it,
             # fine where it does not -- and a length one longer than asked for
@@ -213,10 +353,17 @@ def _is_int(checker, x):
     return _whole(x) and INT_MIN <= x <= INT_MAX
 
 
+def _pattern(validator, pattern, instance, schema):
+    """jsonschema's own `pattern`, with `re.ASCII` (the module docstring says why)."""
+    if validator.is_type(instance, "string") and not re.search(pattern, instance, re.ASCII):
+        yield jsonschema.ValidationError("%r does not match %r" % (instance, pattern))
+
+
 class Ref:
     def __init__(self):
         checker = Draft202012Validator.TYPE_CHECKER.redefine("integer", _is_int)
-        self.cls = validators.extend(Draft202012Validator, type_checker=checker)
+        self.cls = validators.extend(Draft202012Validator, type_checker=checker,
+                                     validators={"pattern": _pattern})
 
     @staticmethod
     def pointer(path):
@@ -247,7 +394,9 @@ class Ref:
             else:
                 code = {"minimum": "minimum", "maximum": "maximum", "minLength": "min_length",
                         "maxLength": "max_length", "enum": "choice", "minItems": "min_items",
-                        "maxItems": "max_items", "pattern": "nul"}[v]
+                        "maxItems": "max_items"}.get(v)
+                if v == "pattern":
+                    code = "nul" if e.validator_value == NUL_PATTERN else "pattern"
                 out.add((self.pointer(base), code)); count += 1
         # `enum` applies to a value of any type, and the bounds to any number;
         # `schema` reports the type and stops (`docs/design.md` §3), so a value
@@ -330,6 +479,8 @@ class Emit:
         self.lines.append("s = %s;" % t)
         if k == "str" and s.get("nul"):
             self.lines.append("s = schema.forbid_nul(s, %s);" % v)
+        if k == "str" and s.get("pattern") is not None:
+            self.lines.append("s = schema.add_pattern(heap, s, %s, %s);" % (v, lex_str(render(s["pattern"]))))
         if k == "choice":
             for value in s["values"]:
                 self.lines.append("s = schema.add_choice(heap, s, %s, %s);" % (v, lex_str(value)))
@@ -410,6 +561,48 @@ fn report[&h, &i, &s, &b](heap: &!h Heap, io: &!i Io, sc: &s schema.Schema, root
 """
 
 
+def drop_refused(cancho, nodes):
+    """Ask `pattern_take` about the pattern of each node; drop the ones it refuses. Answers how many."""
+    if not nodes:
+        return 0
+    src = PRELUDE + """
+fn take[&h, &i, &p](heap: &!h Heap, io: &!i Io, p: &p [byte]) -> [heap, io_write] int {
+    var s = schema.empty(heap);
+    let (s1, n) = schema.new_string(heap, s, 0, 1);
+    s = s1;
+    borrow s as &sr in {
+        io.write_all(io, schema.rule(schema.pattern_take(heap, sr, n, p)));
+        io.write_all(io, "\\n");
+    }
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args } = split(world);
+    release(ffi); release(fs); release(args);
+    borrow mut heap as &!h in {
+        borrow mut io as &!i in {
+"""
+    src += "".join("            take(h, i, %s);\n" % lex_str(render(n["pattern"])) for n in nodes)
+    src += "        }\n    }\n    release(io);\n    release(heap);\n    return 0;\n}\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "take.cho")
+        with open(path, "w") as f:
+            f.write(src)
+        run = subprocess.run([cancho, "run", path] + SRCS + ["--std"], capture_output=True)
+    if run.returncode != 0:
+        sys.stderr.write(run.stderr.decode(errors="replace"))
+        raise SystemExit("the pattern_take program did not run (exit %d)" % run.returncode)
+    tags = run.stdout.decode("utf-8").split("\n")
+    dropped = 0
+    for n, tag in zip(nodes, tags):
+        if tag:
+            n["pattern"] = None
+            dropped += 1
+    return dropped
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cases", type=int, default=300)
@@ -421,8 +614,11 @@ def main():
     gen = Gen(r)
     ref = Ref()
     cases = []
-    for index in range(args.cases):
-        s = gen.schema()
+    schemas = [gen.schema() for _ in range(args.cases)]
+    # A pattern the library refuses (`schema.pattern.size`: a random one can make a large DFA)
+    # would trap the program that declares it; ask `pattern_take` first and drop those.
+    refused = drop_refused(args.cancho, [p for s in schemas for p in patterns_of(s)])
+    for s in schemas:
         doc = valid_value(r, s)
         if r.random() < 0.6:
             doc = corrupt(r, s, doc)
@@ -440,7 +636,7 @@ def main():
         path = os.path.join(tmp, "driver.cho")
         with open(path, "w") as f:
             f.write(src)
-        run = subprocess.run([args.cancho, "run", path, SRC, "--std"], capture_output=True)
+        run = subprocess.run([args.cancho, "run", path] + SRCS + ["--std"], capture_output=True)
     if run.returncode != 0:
         sys.stderr.write(run.stderr.decode(errors="replace"))
         sys.stderr.write("the generated program did not run (exit %d)\n" % run.returncode)
@@ -461,6 +657,7 @@ def main():
             got[cur][1].add((pointer, code))
 
     bad = 0
+    patterned = sum(1 for s, _, _ in cases for _ in patterns_of(s))
     interesting = {"valid": 0, "invalid": 0}
     for index, (s, text, (count, errs)) in enumerate(cases):
         interesting["invalid" if count else "valid"] += 1
@@ -482,8 +679,8 @@ def main():
                 print("DISAGREE case %d\n  document: %s\n  schema:   %s\n  reference: %d %s\n  cancho:   %s %s"
                       % (index, text, json.dumps(json_schema(s)), count, sorted(errs), lex_count,
                          sorted(lex_errs) if lex_errs is not None else None))
-    print("%d cases (%d valid, %d invalid): %s" % (
-        len(cases), interesting["valid"], interesting["invalid"],
+    print("%d cases (%d valid, %d invalid, %d patterns, %d refused): %s" % (
+        len(cases), interesting["valid"], interesting["invalid"], patterned, refused,
         "all agree" if not bad else "%d DISAGREE" % bad))
     return 1 if bad else 0
 
