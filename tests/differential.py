@@ -8,7 +8,11 @@ also as a cancho program that builds the same schema. The program validates
 every document and prints, for each, how many errors it found and each stored
 error's (JSON pointer, code). The reference is the `jsonschema` package
 (Draft 2020-12), with the verdicts compared as *sets of (pointer, code)* and
-counted.
+counted. Some nodes are named (`add_def`), some named nodes are used twice, and
+some named objects contain themselves (a field, or an array that may be empty,
+refers back): the program declares each once, and the JSON Schema it writes,
+with `$ref` and `$defs`, must be the one the generator meant
+(`docs/design.md` §16).
 
 Where the two are specified differently on purpose (`docs/design.md` §3) the
 reference is bent to the cancho rule, and the generator stays out of the
@@ -40,8 +44,9 @@ import jsonschema
 from jsonschema import Draft202012Validator, validators
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRCS = [os.path.join(HERE, "..", "src", f) for f in ("schema.cho", "pattern.cho")]
+SRCS = [os.path.join(HERE, "..", "src", f) for f in ("schema.cho", "pattern.cho", "document.cho")]
 NUL_PATTERN = "^[^\\u0000]*$"
+FOLLOWED = [0]  # references followed while making documents, for the summary
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1
 
 KEYS = ["a", "b", "name", "n", "x y", "a/b", "c~d", "é", "", "k1", "k2", "tags"]
@@ -52,6 +57,36 @@ WORDS = ["red", "green", "blue", "é", "日本", "a/b", "éé"]
 class Gen:
     def __init__(self, rng):
         self.rng = rng
+
+    def top(self):
+        """A schema, with names (`$defs`): some nodes named, some named nodes used again, and some
+        objects that contain themselves through a name (`docs/design.md` §16)."""
+        self.names = 0
+        self.done = []       # named nodes already complete: can be used again anywhere after
+        self.open = []       # named objects being built: a field below can refer back to one
+        return self.schema()
+
+    def name(self, s):
+        r = self.rng
+        if r.random() < (0.3 if s["kind"] == "object" else 0.1):
+            self.names += 1
+            s["name"] = r.choice(["d%d", "Item.v%d", "a-b_%d"]) % self.names
+
+    def field(self, depth):
+        """The node of a field: new, a named node used again, or a reference to an enclosing
+        named object -- only where a document can stop: an optional field, or an array that may
+        be empty."""
+        r = self.rng
+        k = r.random()
+        if self.open and k < 0.2:
+            ref = {"kind": "ref", "target": r.choice(self.open)}
+            if r.random() < 0.5:
+                return ref, False
+            return {"kind": "array", "item": ref, "min": r.choice([None, 0]), "max": r.choice([None, 3]),
+                    "nullable": r.random() < 0.15}, r.random() < 0.5
+        if self.done and k < 0.3:
+            return r.choice(self.done), r.random() < 0.6
+        return self.schema(depth + 1), r.random() < 0.6
 
     def schema(self, depth=0):
         r = self.rng
@@ -77,20 +112,69 @@ class Gen:
         elif kind == "choice":
             s["values"] = r.sample(WORDS, r.randint(1, 3))
         elif kind == "array":
-            s["item"] = self.schema(depth + 1)
+            s["item"] = self.schema(depth + 1) if not self.done or r.random() < 0.8 else r.choice(self.done)
             lo = r.choice([None, 0, 1])
             hi = r.choice([None, 3, 5])
             s["min"], s["max"] = lo, hi
         elif kind == "object":
+            self.name(s)
+            if "name" in s:
+                self.open.append(s)
             n = r.randint(0, 3)
             keys = r.sample(KEYS, n)
-            s["fields"] = [(k, self.schema(depth + 1), r.random() < 0.6) for k in keys]
+            s["fields"] = []
+            for k in keys:
+                sub, required = self.field(depth)
+                s["fields"].append((k, sub, required))
             s["strict"] = r.random() < 0.6
+            if "name" in s:
+                self.open.remove(s)
         s["nullable"] = kind != "any" and r.random() < 0.15
+        if kind != "object":
+            self.name(s)
+        if "name" in s:
+            self.done.append(s)
         return s
 
 
-def json_schema(s):
+def target(s):
+    return s["target"] if s["kind"] == "ref" else s
+
+
+def edges(s):
+    """The nodes `s` holds: an array's item, an object's fields' nodes."""
+    if s["kind"] == "array":
+        return [target(s["item"])]
+    if s["kind"] == "object":
+        return [target(sub) for _, sub, _ in s["fields"]]
+    return []
+
+
+def defs_of(s, order):
+    """The named nodes reachable from `s` by one edge or more, in the order they were named."""
+    seen, todo = set(), list(edges(s))
+    while todo:
+        n = todo.pop()
+        if id(n) not in seen:
+            seen.add(id(n))
+            todo.extend(edges(n))
+    return [n for n in order if id(n) in seen]
+
+
+def document(s, order):
+    """The JSON Schema `json_schema` should write: the root out, every named node below it a
+    `$ref`, and `$defs` for those it reaches."""
+    out = json_schema(s, top=True)
+    defs = defs_of(s, order)
+    if defs:
+        out["$defs"] = {n["name"]: json_schema(n, top=True) for n in defs}
+    return out
+
+
+def json_schema(s, top=False):
+    s = target(s)
+    if not top and "name" in s:
+        return {"$ref": "#/$defs/" + s["name"]}
     k = s["kind"]
     if k == "any":
         return {}
@@ -248,15 +332,17 @@ def sample(r, n):
     return sample(r, r.choice(n[1]))
 
 
-def patterns_of(s):
-    """Every pattern tree in the schema `s`."""
+def patterns_of(s, seen=None):
+    """Every node with a pattern in the schema `s`, once."""
+    seen = set() if seen is None else seen
+    s = target(s)
+    if id(s) in seen:
+        return
+    seen.add(id(s))
     if s["kind"] == "str" and s.get("pattern") is not None:
         yield s
-    if s["kind"] == "array":
-        yield from patterns_of(s["item"])
-    if s["kind"] == "object":
-        for _, sub, _ in s["fields"]:
-            yield from patterns_of(sub)
+    for n in edges(s):
+        yield from patterns_of(n, seen)
 
 
 # ------------------------------------------------------------------- documents
@@ -270,7 +356,12 @@ def ascii_str(r, lo, hi):
     return "".join(r.choice(ALPHABET) for _ in range(n))
 
 
-def valid_value(r, s):
+def valid_value(r, s, budget=3):
+    """A value `s` accepts. `budget` is how many more times a reference to an enclosing node may
+    be followed; with none left, a field that refers back is left out and such an array is empty."""
+    if s["kind"] == "ref":
+        s, budget = s["target"], budget - 1
+        FOLLOWED[0] += 1
     k = s["kind"]
     if s["nullable"] and r.random() < 0.2:
         return None
@@ -304,23 +395,28 @@ def valid_value(r, s):
     if k == "array":
         lo = s["min"] or 0
         hi = s["max"] if s["max"] is not None else lo + 3
-        return [valid_value(r, s["item"]) for _ in range(r.choice([lo, max(lo, hi), r.randint(lo, max(lo, hi))]))]
+        if s["item"]["kind"] == "ref" and budget <= 0:
+            return []
+        return [valid_value(r, s["item"], budget) for _ in range(r.choice([lo, max(lo, hi), r.randint(lo, max(lo, hi))]))]
     out = {}
     for name, sub, required in s["fields"]:
+        if sub["kind"] == "ref" and budget <= 0:
+            continue
         if required or r.random() < 0.5:
-            out[name] = valid_value(r, sub)
+            out[name] = valid_value(r, sub, budget)
     return out
 
 
 def corrupt(r, s, v):
     """Make `v` (valid for `s`) wrong in one or two places, or leave it alone."""
+    s = target(s)
     k = s["kind"]
     if r.random() < 0.25:
         return r.choice([None, True, 7, -3, 2.5, "zz", [], {}, [1], {"zz": 1}, 1.0, 10**30, "é", "😀"])
     if k == "array" and isinstance(v, list):
         out = [corrupt(r, s["item"], x) if r.random() < 0.5 else x for x in v]
         if r.random() < 0.2:
-            out = out + [valid_value(r, s["item"])] * r.randint(1, 4)
+            out = out + [valid_value(r, s["item"], 0)] * r.randint(1, 4)
         return out
     if k == "object" and isinstance(v, dict):
         out = {}
@@ -433,12 +529,25 @@ class Emit:
     def __init__(self):
         self.lines = []
         self.n = 0
+        self.made = {}       # id of a node already declared: its variable
+        self.order = []      # named nodes, in the order `add_def` is called
 
     def fresh(self):
         self.n += 1
         return self.n
 
+    def named(self, s, v):
+        self.made[id(s)] = v
+        if "name" in s:
+            self.lines.append("s = schema.add_def(heap, s, %s, %s);" % (v, lex_str(s["name"])))
+            self.order.append(s)
+
     def node(self, s):
+        # A node used again, or referred back to, is declared once (an object before its fields,
+        # so that a field can refer back to it).
+        s = target(s)
+        if id(s) in self.made:
+            return self.made[id(s)]
         k = s["kind"]
         i = self.fresh()
         t, v = "t%d" % i, "n%d" % i
@@ -461,14 +570,12 @@ class Emit:
             self.lines.append("let (%s, %s) = schema.new_array(heap, s, %s, %s, %s);" % (
                 t, v, item, "0" if s["min"] is None else str(s["min"]), int_expr(s["max"], False)))
         elif k == "object":
-            kids = []
-            for name, sub, required in s["fields"]:
-                kid = self.node(sub)
-                kids.append((name, kid, required))
             self.lines.append("let (%s, %s) = schema.new_object(heap, s, %s);" % (
                 t, v, "true" if s["strict"] else "false"))
             self.lines.append("s = %s;" % t)
-            for name, kid, required in kids:
+            self.named(s, v)
+            for name, sub, required in s["fields"]:
+                kid = self.node(sub)
                 self.lines.append("s = schema.add_field(heap, s, %s, %s, %s, %s);" % (
                     v, lex_str(name), kid, "true" if required else "false"))
             if s["nullable"]:
@@ -486,11 +593,11 @@ class Emit:
                 self.lines.append("s = schema.add_choice(heap, s, %s, %s);" % (v, lex_str(value)))
         if s["nullable"]:
             self.lines.append("s = schema.make_nullable(s, %s);" % v)
+        self.named(s, v)
         return v
 
 
-def case_source(index, s, doc_text):
-    e = Emit()
+def case_source(index, s, doc_text, e):
     root = e.node(s)
     body = "\n    ".join(e.lines)
     return f"""fn case_{index}[&h, &i](heap: &!h Heap, io: &!i Io) -> [heap, io_write] int {{
@@ -614,7 +721,7 @@ def main():
     gen = Gen(r)
     ref = Ref()
     cases = []
-    schemas = [gen.schema() for _ in range(args.cases)]
+    schemas = [gen.top() for _ in range(args.cases)]
     # A pattern the library refuses (`schema.pattern.size`: a random one can make a large DFA)
     # would trap the program that declares it; ask `pattern_take` first and drop those.
     refused = drop_refused(args.cancho, [p for s in schemas for p in patterns_of(s)])
@@ -624,9 +731,11 @@ def main():
             doc = corrupt(r, s, doc)
         text = json.dumps(doc, ensure_ascii=r.random() < 0.7, separators=(",", ":"))
         parsed = json.loads(text)
-        cases.append((s, text, ref.errors(json_schema(s), parsed)))
+        e = Emit()
+        source = case_source(len(cases), s, text, e)
+        cases.append((s, text, ref.errors(document(s, e.order), parsed), source, e.order))
 
-    src = PRELUDE + "\n".join(case_source(i, s, t) for i, (s, t, _) in enumerate(cases))
+    src = PRELUDE + "\n".join(c[3] for c in cases)
     src += "\nfn main(world: World) -> [] int {\n    let Split { io, ffi, fs, heap, args } = split(world);\n"
     src += "    release(ffi); release(fs); release(args);\n    borrow mut heap as &!h in {\n        borrow mut io as &!i in {\n"
     src += "".join("            case_%d(h, i);\n" % i for i in range(len(cases)))
@@ -657,15 +766,17 @@ def main():
             got[cur][1].add((pointer, code))
 
     bad = 0
-    patterned = sum(1 for s, _, _ in cases for _ in patterns_of(s))
+    patterned = sum(1 for c in cases for _ in patterns_of(c[0]))
+    named = sum(len(c[4]) for c in cases)
+    recursive = sum(1 for c in cases if any(id(n) in map(id, defs_of(n, c[4])) for n in c[4]))
     interesting = {"valid": 0, "invalid": 0}
-    for index, (s, text, (count, errs)) in enumerate(cases):
+    for index, (s, text, (count, errs), _, order) in enumerate(cases):
         interesting["invalid" if count else "valid"] += 1
         lex_count, lex_errs = got.get(index, [None, None])
         # The schema the library *generates* must be the one the generator meant,
         # and must give the reference the same verdict the library's own
         # validator gave: one declaration, two uses (`docs/design.md` §1).
-        built = json_schema(s)
+        built = document(s, order)
         made = json.loads(generated[index]) if index in generated else None
         from_made = ref.errors(made, json.loads(text)) if made is not None else None
         if made != built or from_made != (count, errs):
@@ -677,10 +788,10 @@ def main():
             bad += 1
             if bad <= 5:
                 print("DISAGREE case %d\n  document: %s\n  schema:   %s\n  reference: %d %s\n  cancho:   %s %s"
-                      % (index, text, json.dumps(json_schema(s)), count, sorted(errs), lex_count,
+                      % (index, text, json.dumps(built), count, sorted(errs), lex_count,
                          sorted(lex_errs) if lex_errs is not None else None))
-    print("%d cases (%d valid, %d invalid, %d patterns, %d refused): %s" % (
-        len(cases), interesting["valid"], interesting["invalid"], patterned, refused,
+    print("%d cases (%d valid, %d invalid, %d patterns, %d refused, %d names, %d schemas recursive, %d references followed): %s" % (
+        len(cases), interesting["valid"], interesting["invalid"], patterned, refused, named, recursive, FOLLOWED[0],
         "all agree" if not bad else "%d DISAGREE" % bad))
     return 1 if bad else 0
 

@@ -1,0 +1,451 @@
+module schema;
+
+// Names (`$defs`, `$ref`) and the JSON Schema a node is written as (`docs/design.md` §5, §10, §16).
+//
+// The third file of the module `schema` (`src/schema.cho` is the first: its imports are the
+// module's, written once, there).
+//
+// A node may be given a name (`add_def`). Where a named node is used inside another, the document
+// says `{"$ref":"#/$defs/<name>"}`, and the root lists every named node it refers to under `$defs`,
+// once; validation does not change, so an error inside a named node has the pointer it always had.
+// A name is what lets a node contain itself -- a tree whose children are trees -- because a document
+// cannot be written out to infinite depth, while validation follows the body, which is finite.
+
+// ---------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------
+
+// A name is three ints: the node, and where its text starts in the pool and how long it is.
+fn def_width() -> [] int {
+    return 3;
+}
+
+fn rule_def_name() -> [] int {
+    return 9;
+}
+
+fn rule_def_duplicate() -> [] int {
+    return 10;
+}
+
+fn rule_def_twice() -> [] int {
+    return 11;
+}
+
+fn rule_def_cycle() -> [] int {
+    return 12;
+}
+
+// How many names there are.
+pub fn def_count[&s](s: &s Schema) -> [] int {
+    return vec.size(s.defs) / def_width();
+}
+
+// The node of the `i`-th name, in the order `add_def` was called.
+pub fn def_node[&s](s: &s Schema, i: int) -> [] int {
+    return vec.get(s.defs, i * def_width());
+}
+
+// The `i`-th name.
+pub fn def_name[&s](s: &s Schema, i: int) -> [] &s [byte] {
+    let off = vec.get(s.defs, i * def_width() + 1);
+    let n = vec.get(s.defs, i * def_width() + 2);
+    return buffer.bytes(s.text)[off..off + n];
+}
+
+// Which name `node` has, or -1.
+fn def_of[&s](s: &s Schema, node: int) -> [] int {
+    var i = 0;
+    while i < def_count(s) {
+        if def_node(s, i) == node {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// A name is one or more of `A-Z a-z 0-9 . _ -`: what OpenAPI 3.1 allows as the key of a component,
+// so the same name serves `$defs` and `components/schemas`, and no pointer or URI has to escape it.
+fn name_ok[&n](name: &n [byte]) -> [] bool {
+    if len(name) == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < len(name) {
+        let c = int_of(name[i]);
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 46 || c == 95 || c == 45) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether `add_def(heap, s, node, name)` would take it: 0, or the code of what is wrong (`rule`
+// names it): `node` is not a node (`schema.node`); the name is empty or has a character outside
+// `A-Z a-z 0-9 . _ -` (`schema.def.name`); another node has the name (`schema.def.duplicate`); the
+// node has a name already (`schema.def.twice`).
+pub fn def_take[&s, &n](s: &s Schema, node: int, name: &n [byte]) -> [] int {
+    if node < 0 || node >= node_count(s) {
+        return rule_node();
+    }
+    if !name_ok(name) {
+        return rule_def_name();
+    }
+    var i = 0;
+    while i < def_count(s) {
+        if bytes.equal(def_name(s, i), name) {
+            return rule_def_duplicate();
+        }
+        i = i + 1;
+    }
+    if def_of(s, node) >= 0 {
+        return rule_def_twice();
+    }
+    return 0;
+}
+
+// Name `node`: where another node holds it, the JSON Schema refers to it (`$ref`) instead of
+// writing it again, and `json_schema` lists it once under `$defs`. A node that contains itself
+// (through an array or a field) needs a name somewhere on the way round (`cycle_take`). Traps on a
+// name `def_take` refuses: the program's mistake, found when the schema is declared.
+pub fn add_def[&h, &n](heap: &!h Heap, s: Schema, node: int, name: &n [byte]) -> [heap] Schema {
+    var sc = s;
+    var take = 0;
+    borrow sc as &sr in {
+        take = def_take(sr, node, name);
+    }
+    if take != 0 {
+        trap();
+    }
+    let Schema { nodes, fields, members, text, pats, defs } = sc;
+    var t = text;
+    var at = 0;
+    borrow t as &tr in {
+        at = buffer.size(tr);
+    }
+    t = buffer.append(heap, t, name);
+    var d = vec.push(heap, defs, node);
+    d = vec.push(heap, d, at);
+    d = vec.push(heap, d, len(name));
+    return Schema { nodes: nodes, fields: fields, members: members, text: t, pats: pats, defs: d };
+}
+
+// ---------------------------------------------------------------------
+// Cycles
+// ---------------------------------------------------------------------
+//
+// A node's children: an array's item, an object's fields' nodes. A child that is not a node (a
+// mistaken id) is not followed here; the writer and the validator meet it as they always have.
+
+// Mark in `seen` every node reachable from `node` by one edge or more (not `node` itself, unless a
+// path leads back to it).
+fn reach[&s, &m](s: &s Schema, node: int, seen: &!m [int]) -> [] int {
+    let kind = node_at(s, node, 0);
+    if kind == kind_array() {
+        let c = node_at(s, node, 2);
+        if c >= 0 && c < len(seen) && seen[c] == 0 {
+            seen[c] = 1;
+            reach(s, c, seen);
+        }
+    } else if kind == kind_object() {
+        var f = node_at(s, node, 2);
+        while f >= 0 {
+            let c = vec.get(s.fields, f * field_width() + 2);
+            if c >= 0 && c < len(seen) && seen[c] == 0 {
+                seen[c] = 1;
+                reach(s, c, seen);
+            }
+            f = vec.get(s.fields, f * field_width() + 4);
+        }
+    }
+    return 0;
+}
+
+// Whether a path of nodes with no name leads from `node` (one with no name) back to a node on the
+// current path: depth-first, `colour` 0 not seen, 1 on the path, 2 done.
+fn unnamed_cycle[&s, &m](s: &s Schema, node: int, colour: &!m [int]) -> [] bool {
+    colour[node] = 1;
+    var found = false;
+    let kind = node_at(s, node, 0);
+    if kind == kind_array() {
+        found = unnamed_step(s, node_at(s, node, 2), colour);
+    } else if kind == kind_object() {
+        var f = node_at(s, node, 2);
+        while f >= 0 && !found {
+            found = unnamed_step(s, vec.get(s.fields, f * field_width() + 2), colour);
+            f = vec.get(s.fields, f * field_width() + 4);
+        }
+    }
+    colour[node] = 2;
+    return found;
+}
+
+fn unnamed_step[&s, &m](s: &s Schema, c: int, colour: &!m [int]) -> [] bool {
+    if c < 0 || c >= len(colour) || def_of(s, c) >= 0 {
+        return false;
+    }
+    if colour[c] == 1 {
+        return true;
+    }
+    if colour[c] == 0 {
+        return unnamed_cycle(s, c, colour);
+    }
+    return false;
+}
+
+// Whether the JSON Schema of `root` can be written: 0, or `schema.node` (`root` is not a node), or
+// `schema.def.cycle`: a node reachable from `root` contains itself by a path on which no node has a
+// name, so the document would be infinite. (Validation does not care: it follows the body, and every
+// step goes one level into it.) `json_schema` and `json_schema_under` trap on it.
+pub fn cycle_take[&h, &s](heap: &!h Heap, s: &s Schema, root: int) -> [heap] int {
+    let n = node_count(s);
+    if root < 0 || root >= n {
+        return rule_node();
+    }
+    let seen = box_slice(heap, n, 0);
+    let colour = box_slice(heap, n, 0);
+    var found = false;
+    borrow mut seen as &!sw in {
+        let marks = contents(sw);
+        marks[root] = 1;
+        reach(s, root, marks);
+        borrow mut colour as &!cw in {
+            let c = contents(cw);
+            var i = 0;
+            while i < n && !found {
+                if marks[i] == 1 && c[i] == 0 && def_of(s, i) < 0 {
+                    found = unnamed_cycle(s, i, c);
+                }
+                i = i + 1;
+            }
+        }
+    }
+    unbox_slice(heap, colour);
+    unbox_slice(heap, seen);
+    if found {
+        return rule_def_cycle();
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// JSON Schema (2020-12, which is what OpenAPI 3.1 uses)
+// ---------------------------------------------------------------------
+
+// The type keyword for a node: `"string"`, or `["string","null"]` if it may be
+// `null`. (A nullable *choice* is `enum` with `null` among its members, below:
+// `enum` applies to every type in JSON Schema, so that is the only way to say it.)
+fn write_type[&h](heap: &!h Heap, w: json.Writer, name: &static [byte], nullable: bool) -> [heap] json.Writer {
+    var o = json.put_key(heap, w, "type");
+    if nullable {
+        o = json.begin_array(heap, o);
+        o = json.put_string(heap, o, name);
+        o = json.put_string(heap, o, "null");
+        o = json.end_array(heap, o);
+    } else {
+        o = json.put_string(heap, o, name);
+    }
+    return o;
+}
+
+// What `forbid_nul` writes: no U+0000 anywhere.
+fn nul_pattern() -> [] &static [byte] {
+    return "^[^\\u0000]*$";
+}
+
+// A node where another holds it: a reference if it has a name, else the node written out.
+fn write_child[&h, &s, &p](heap: &!h Heap, sc: &s Schema, node: int, w: json.Writer, prefix: &p [byte]) -> [heap] json.Writer {
+    var o = json.begin_object(heap, w);
+    let d = def_of(sc, node);
+    if d >= 0 {
+        o = json.put_key(heap, o, "$ref");
+        var target = buffer.append(heap, buffer.empty(heap, 64), prefix);
+        target = buffer.append(heap, target, def_name(sc, d));
+        borrow target as &tb in {
+            o = json.put_string(heap, o, buffer.bytes(tb));
+        }
+        buffer.drop(heap, target);
+    } else {
+        o = write_body(heap, sc, node, o, prefix);
+    }
+    return json.end_object(heap, o);
+}
+
+// The keywords of `node`, into an object the caller has opened. The node itself is written out
+// whether or not it has a name; the nodes inside it go through `write_child`.
+fn write_body[&h, &s, &p](heap: &!h Heap, sc: &s Schema, node: int, w: json.Writer, prefix: &p [byte]) -> [heap] json.Writer {
+    let kind = node_at(sc, node, 0);
+    let nullable = node_at(sc, node, 1) & flag_nullable() != 0;
+    var o = w;
+    if kind == kind_bool() {
+        o = write_type(heap, o, "boolean", nullable);
+    } else if kind == kind_number() {
+        o = write_type(heap, o, "number", nullable);
+    } else if kind == kind_int() {
+        o = write_type(heap, o, "integer", nullable);
+        if node_at(sc, node, 2) != int_min() {
+            o = json.put_key(heap, o, "minimum");
+            o = json.put_int(heap, o, node_at(sc, node, 2));
+        }
+        if node_at(sc, node, 3) != int_max() {
+            o = json.put_key(heap, o, "maximum");
+            o = json.put_int(heap, o, node_at(sc, node, 3));
+        }
+    } else if kind == kind_string() {
+        o = write_type(heap, o, "string", nullable);
+        let lo = node_at(sc, node, 2);
+        let hi = node_at(sc, node, 3);
+        if lo > 0 {
+            o = json.put_key(heap, o, "minLength");
+            o = json.put_int(heap, o, lo);
+        }
+        if hi != int_max() {
+            o = json.put_key(heap, o, "maxLength");
+            o = json.put_int(heap, o, hi);
+        }
+        // One `pattern` keyword: the declared one if there is one, else the U+0000 rule's, which
+        // then goes in an `allOf` (below).
+        let declared = node_at(sc, node, 7) > 0;
+        if declared {
+            o = json.put_key(heap, o, "pattern");
+            o = json.put_string(heap, o, pattern_text(sc, node_at(sc, node, 7) - 1));
+        } else if node_at(sc, node, 6) == 1 {
+            o = json.put_key(heap, o, "pattern");
+            o = json.put_string(heap, o, nul_pattern());
+        }
+        if node_at(sc, node, 4) >= 0 {
+            o = json.put_key(heap, o, "enum");
+            o = json.begin_array(heap, o);
+            var m = node_at(sc, node, 4);
+            let pool = buffer.bytes(sc.text);
+            while m >= 0 {
+                let off = vec.get(sc.members, m * member_width());
+                let n = vec.get(sc.members, m * member_width() + 1);
+                o = json.put_string(heap, o, pool[off..off + n]);
+                m = vec.get(sc.members, m * member_width() + 2);
+            }
+            if nullable {
+                o = json.put_null(heap, o);
+            }
+            o = json.end_array(heap, o);
+        }
+        if declared && node_at(sc, node, 6) == 1 {
+            o = json.put_key(heap, o, "allOf");
+            o = json.begin_array(heap, o);
+            o = json.begin_object(heap, o);
+            o = json.put_key(heap, o, "pattern");
+            o = json.put_string(heap, o, nul_pattern());
+            o = json.end_object(heap, o);
+            o = json.end_array(heap, o);
+        }
+    } else if kind == kind_array() {
+        o = write_type(heap, o, "array", nullable);
+        o = json.put_key(heap, o, "items");
+        o = write_child(heap, sc, node_at(sc, node, 2), o, prefix);
+        if node_at(sc, node, 3) > 0 {
+            o = json.put_key(heap, o, "minItems");
+            o = json.put_int(heap, o, node_at(sc, node, 3));
+        }
+        if node_at(sc, node, 4) != int_max() {
+            o = json.put_key(heap, o, "maxItems");
+            o = json.put_int(heap, o, node_at(sc, node, 4));
+        }
+    } else if kind == kind_object() {
+        o = write_type(heap, o, "object", nullable);
+        o = json.put_key(heap, o, "properties");
+        o = json.begin_object(heap, o);
+        var f = node_at(sc, node, 2);
+        var required = 0;
+        while f >= 0 {
+            o = json.put_key(heap, o, field_name(sc, f));
+            o = write_child(heap, sc, vec.get(sc.fields, f * field_width() + 2), o, prefix);
+            required = required + vec.get(sc.fields, f * field_width() + 3);
+            f = vec.get(sc.fields, f * field_width() + 4);
+        }
+        o = json.end_object(heap, o);
+        if required > 0 {
+            o = json.put_key(heap, o, "required");
+            o = json.begin_array(heap, o);
+            f = node_at(sc, node, 2);
+            while f >= 0 {
+                if vec.get(sc.fields, f * field_width() + 3) == 1 {
+                    o = json.put_string(heap, o, field_name(sc, f));
+                }
+                f = vec.get(sc.fields, f * field_width() + 4);
+            }
+            o = json.end_array(heap, o);
+        }
+        if node_at(sc, node, 4) == 1 {
+            o = json.put_key(heap, o, "additionalProperties");
+            o = json.put_bool(heap, o, false);
+        }
+    }
+    return o;
+}
+
+// The JSON Schema for schema node `root`, compact. Deterministic: members, fields
+// and `required` come out in the order they were added, so the same schema is the
+// same bytes on every run and can be hashed, diffed and checked in.
+//
+// It says what `validate` accepts. A nullable string with choices lists `null`
+// among its `enum` members, because `enum` constrains every type.
+//
+// A named node inside it is `{"$ref":"#/$defs/<name>"}`, and the root lists under `$defs`, in
+// the order the names were added, every named node it reaches -- itself too, if it is named and
+// contains itself. The root is written out, named or not. With no names, nothing changes. Traps if
+// `cycle_take` refuses `root`.
+pub fn json_schema[&h, &s](heap: &!h Heap, sc: &s Schema, root: int) -> [heap] buffer.Buffer {
+    if cycle_take(heap, sc, root) != 0 {
+        trap();
+    }
+    var w = json.begin_object(heap, json.writer(heap, 256));
+    w = write_body(heap, sc, root, w, "#/$defs/");
+    let n = def_count(sc);
+    if n > 0 {
+        let seen = box_slice(heap, node_count(sc), 0);
+        borrow mut seen as &!sw in {
+            let marks = contents(sw);
+            reach(sc, root, marks);
+            var any = false;
+            var i = 0;
+            while i < n {
+                any = any || marks[def_node(sc, i)] == 1;
+                i = i + 1;
+            }
+            if any {
+                w = json.put_key(heap, w, "$defs");
+                w = json.begin_object(heap, w);
+                i = 0;
+                while i < n {
+                    if marks[def_node(sc, i)] == 1 {
+                        w = json.put_key(heap, w, def_name(sc, i));
+                        w = json.begin_object(heap, w);
+                        w = write_body(heap, sc, def_node(sc, i), w, "#/$defs/");
+                        w = json.end_object(heap, w);
+                    }
+                    i = i + 1;
+                }
+                w = json.end_object(heap, w);
+            }
+        }
+        unbox_slice(heap, seen);
+    }
+    return json.finish(json.end_object(heap, w));
+}
+
+// The JSON Schema for `root` as part of a larger document that holds the named nodes itself: a
+// named node inside it is `{"$ref":"<prefix><name>"}`, and no `$defs` is written. For OpenAPI,
+// `prefix` is `#/components/schemas/` and the document lists each name (`def_count`, `def_node`,
+// `def_name`) under `components/schemas`, written with this function: a `#/$defs/...` inside a
+// component would be read against the OpenAPI document, not the component. Traps if `cycle_take`
+// refuses `root`.
+pub fn json_schema_under[&h, &s, &p](heap: &!h Heap, sc: &s Schema, root: int, prefix: &p [byte]) -> [heap] buffer.Buffer {
+    if cycle_take(heap, sc, root) != 0 {
+        trap();
+    }
+    var w = json.begin_object(heap, json.writer(heap, 256));
+    w = write_body(heap, sc, root, w, prefix);
+    return json.finish(json.end_object(heap, w));
+}

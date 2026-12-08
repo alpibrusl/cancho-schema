@@ -38,7 +38,7 @@ jobs:
         run: cargo build --release -p cancho
 
       # The store under .cancho-vcs is what cancho-web and other consumers build from, not
-      # src/*.cho; a source change that does not republish it reaches no one. The module is two
+      # src/*.cho; a source change that does not republish it reaches no one. The module is three
       # files and a store is published from one, so the script joins them.
       - name: The committed store is what src/*.cho publishes
         working-directory: schema

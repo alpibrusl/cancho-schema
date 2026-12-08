@@ -1114,3 +1114,231 @@ fn test_json_schema_writes_the_pattern[&h](heap: &!h Heap) -> [heap] int {
     schema.drop(heap, s);
     return 0;
 }
+
+// ---------------------------------------------------------------------
+// Names: `$defs` and `$ref` (`docs/design.md` §16)
+// ---------------------------------------------------------------------
+
+// {"a": item, "b"?: [item]}, item = {"n": int 0..9} named `item`
+fn shared[&h](heap: &!h Heap) -> [heap] (schema.Schema, int) {
+    var s = schema.empty(heap);
+    let (s1, n) = schema.new_int(heap, s, 0, 9);
+    let (s2, item) = schema.new_object(heap, s1, true);
+    s = schema.add_field(heap, s2, item, "n", n, true);
+    s = schema.add_def(heap, s, item, "item");
+    let (s3, list) = schema.new_array(heap, s, item, 0, 2);
+    let (s4, note) = schema.new_object(heap, s3, true);
+    s = schema.add_field(heap, s4, note, "a", item, true);
+    s = schema.add_field(heap, s, note, "b", list, false);
+    return (s, note);
+}
+
+// A named node is written once, under `$defs`, and referred to where it is used; the root lists
+// only the names it reaches; a named root is written out.
+fn test_a_named_node_is_written_once_and_referred_to[&h](heap: &!h Heap) -> [heap] int {
+    let (s, note) = shared(heap);
+    var t = s;
+    let (t1, unused) = schema.new_bool(heap, t);
+    t = schema.add_def(heap, t1, unused, "flag");
+    borrow t as &sr in {
+        schema_text(heap, sr, note, "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#/$defs/item\"},\"b\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/item\"},\"maxItems\":2}},\"required\":[\"a\"],\"additionalProperties\":false,\"$defs\":{\"item\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}},\"required\":[\"n\"],\"additionalProperties\":false}}}");
+        // The named node as a root: written out, with nothing to list.
+        schema_text(heap, sr, 1, "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}},\"required\":[\"n\"],\"additionalProperties\":false}");
+        test.assert_eq(schema.def_count(sr), 2);
+        test.assert_eq(schema.def_node(sr, 0), 1);
+        test.assert(bytes.equal(schema.def_name(sr, 0), "item"));
+        test.assert_eq(schema.def_node(sr, 1), unused);
+        test.assert(bytes.equal(schema.def_name(sr, 1), "flag"));
+    }
+    schema.drop(heap, t);
+    return 0;
+}
+
+// Validation does not change: an error inside a named node has the pointer of the value.
+fn test_an_error_inside_a_named_node_has_its_pointer[&h](heap: &!h Heap) -> [heap] int {
+    let (s, note) = shared(heap);
+    borrow s as &sr in {
+        says(heap, sr, note, "{\"a\":{\"n\":1},\"b\":[{\"n\":2}]}", 4, "ok");
+        says(heap, sr, note, "{\"a\":{\"n\":10},\"b\":[{\"n\":2},{\"m\":3}]}", 4, "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":3,\"errors\":[{\"pointer\":\"/a/n\",\"code\":\"maximum\",\"detail\":\"is above the maximum\"},{\"pointer\":\"/b/1/n\",\"code\":\"required\",\"detail\":\"is required\"},{\"pointer\":\"/b/1/m\",\"code\":\"unknown\",\"detail\":\"is not a known field\"}]}");
+    }
+    schema.drop(heap, s);
+    return 0;
+}
+
+// tree = {"name": string 1..8, "children"?: [tree]}, named `tree`
+fn tree[&h](heap: &!h Heap) -> [heap] (schema.Schema, int) {
+    var s = schema.empty(heap);
+    let (s1, name) = schema.new_string(heap, s, 1, 8);
+    let (s2, node) = schema.new_object(heap, s1, true);
+    s = schema.add_def(heap, s2, node, "tree");
+    let (s3, kids) = schema.new_array(heap, s, node, 0, schema.int_max());
+    s = schema.add_field(heap, s3, node, "name", name, true);
+    s = schema.add_field(heap, s, node, "children", kids, false);
+    return (s, node);
+}
+
+// `depth` levels of {"name":"x","children":[...]}, the innermost with `last` as its name.
+fn nested[&h, &l](heap: &!h Heap, depth: int, last: &l [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.empty(heap, 64);
+    var i = 0;
+    while i < depth {
+        b = buffer.append(heap, b, "{\"name\":\"");
+        if i == depth - 1 {
+            b = buffer.append(heap, b, last);
+        } else {
+            b = buffer.append(heap, b, "x");
+        }
+        b = buffer.append(heap, b, "\"");
+        if i < depth - 1 {
+            b = buffer.append(heap, b, ",\"children\":[");
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < depth {
+        if i > 0 {
+            b = buffer.append(heap, b, "]");
+        }
+        b = buffer.append(heap, b, "}");
+        i = i + 1;
+    }
+    return b;
+}
+
+// A node that contains itself, through a name: validation follows the body, which is finite, to
+// the depth `std.json` parses (128 levels; a tree level is two, an object and an array).
+fn test_a_tree_of_trees_validates_to_the_depth_of_the_body[&h](heap: &!h Heap) -> [heap] int {
+    let (s, root) = tree(heap);
+    borrow s as &sr in {
+        schema_text(heap, sr, root, "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8},\"children\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/tree\"}}},\"required\":[\"name\"],\"additionalProperties\":false,\"$defs\":{\"tree\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8},\"children\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/tree\"}}},\"required\":[\"name\"],\"additionalProperties\":false}}}");
+        says(heap, sr, root, "{\"name\":\"a\",\"children\":[{\"name\":\"b\"},{\"name\":\"c\",\"children\":[]}]}", 4, "ok");
+        says(heap, sr, root, "{\"name\":\"a\",\"children\":[{\"name\":\"b\"},{\"name\":\"c\",\"children\":[{\"name\":\"\"},{\"nom\":1}]}]}", 4, "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":3,\"errors\":[{\"pointer\":\"/children/1/children/0/name\",\"code\":\"min_length\",\"detail\":\"is too short\"},{\"pointer\":\"/children/1/children/1/name\",\"code\":\"required\",\"detail\":\"is required\"},{\"pointer\":\"/children/1/children/1/nom\",\"code\":\"unknown\",\"detail\":\"is not a known field\"}]}");
+        // 64 levels nest 127 deep: parsed, and validated all the way down.
+        let deep = nested(heap, 64, "");
+        borrow deep as &db in {
+            let body = buffer.bytes(db);
+            let got = verdict(heap, sr, root, body, 4);
+            borrow got as &g in {
+                let text = buffer.bytes(g);
+                test.assert(bytes.ends_with(text, "/children/0/name\",\"code\":\"min_length\",\"detail\":\"is too short\"}]}"));
+                test.assert(bytes.starts_with(text, "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":1,"));
+            }
+            buffer.drop(heap, got);
+        }
+        buffer.drop(heap, deep);
+        let fine = nested(heap, 64, "leaf");
+        borrow fine as &fb in {
+            says(heap, sr, root, buffer.bytes(fb), 4, "ok");
+        }
+        buffer.drop(heap, fine);
+    }
+    schema.drop(heap, s);
+    return 0;
+}
+
+// A field of a node that contains itself through fields: its slot holds the last value validated,
+// the innermost, as for a node used twice.
+fn test_a_slot_of_a_recursive_field_holds_the_innermost_value[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, link) = schema.new_object(heap, s, true);
+    s = schema.add_def(heap, s1, link, "link");
+    let (s2, n) = schema.new_int(heap, s, 0, 9);
+    s = schema.add_field(heap, s2, link, "n", n, true);
+    s = schema.add_field(heap, s, link, "next", link, false);
+    let body = "{\"n\":1,\"next\":{\"n\":2,\"next\":{\"n\":3}}}";
+    let tape = box_slice(heap, json.tape_len(body), 0);
+    let slots = box_slice(heap, 2, 0);
+    let errs = box_slice(heap, schema.errors_len(4), 0);
+    borrow mut tape as &!tw in {
+        let t = contents(tw);
+        json.parse(body, t);
+        borrow mut slots as &!sw in {
+            borrow mut errs as &!ew in {
+                borrow s as &sr in {
+                    test.assert_eq(schema.validate(sr, link, body, t, contents(sw), contents(ew)), 0);
+                }
+                test.assert_eq(json.to_int(body, t, contents(sw)[0]), 3);
+            }
+        }
+    }
+    unbox_slice(heap, errs);
+    unbox_slice(heap, slots);
+    unbox_slice(heap, tape);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// A cycle needs a name on the way round; one with none is refused (`cycle_take`) before a document
+// is written. Validation of such a schema still ends: it follows the body.
+fn test_a_cycle_without_a_name_is_refused_by_rule[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, a) = schema.new_object(heap, s, false);
+    let (s2, list) = schema.new_array(heap, s1, a, 0, 3);
+    s = schema.add_field(heap, s2, a, "kids", list, false);
+    let (s3, b) = schema.new_object(heap, s, false);
+    let (s4, c) = schema.new_string(heap, s3, 0, 4);
+    s = schema.add_field(heap, s4, b, "c", c, true);
+    let (s5, outer) = schema.new_object(heap, s, true);
+    s = schema.add_field(heap, s5, outer, "a", a, false);
+    borrow s as &sr in {
+        test.assert(bytes.equal(schema.rule(schema.cycle_take(heap, sr, a)), "schema.def.cycle"));
+        test.assert(bytes.equal(schema.rule(schema.cycle_take(heap, sr, list)), "schema.def.cycle"));
+        test.assert(bytes.equal(schema.rule(schema.cycle_take(heap, sr, outer)), "schema.def.cycle"));
+        // Not reachable from `b`: nothing to refuse there.
+        test.assert_eq(schema.cycle_take(heap, sr, b), 0);
+        test.assert(bytes.equal(schema.rule(schema.cycle_take(heap, sr, outer + 1)), "schema.node"));
+        test.assert(bytes.equal(schema.rule(schema.cycle_take(heap, sr, 0 - 1)), "schema.node"));
+        says(heap, sr, outer, "{\"a\":{\"kids\":[{\"kids\":[{}]},{\"kids\":7}]}}", 4, "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":1,\"errors\":[{\"pointer\":\"/a/kids/1/kids\",\"code\":\"type\",\"detail\":\"has the wrong type\"}]}");
+    }
+    // A name anywhere on the way round is enough, the array's included.
+    s = schema.add_def(heap, s, list, "kids");
+    borrow s as &sr in {
+        test.assert_eq(schema.cycle_take(heap, sr, outer), 0);
+        schema_text(heap, sr, outer, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"kids\":{\"$ref\":\"#/$defs/kids\"}}}},\"additionalProperties\":false,\"$defs\":{\"kids\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"kids\":{\"$ref\":\"#/$defs/kids\"}}},\"maxItems\":3}}}");
+    }
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn test_what_def_take_refuses_by_rule[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, a) = schema.new_int(heap, s, 0, 9);
+    let (s2, b) = schema.new_bool(heap, s1);
+    s = schema.add_def(heap, s2, a, "Item.v1_x-y");
+    borrow s as &sr in {
+        test.assert_eq(schema.def_take(sr, b, "Z09azAZ.-_"), 0);
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, b, "")), "schema.def.name"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, b, "a b")), "schema.def.name"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, b, "a/b")), "schema.def.name"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, b, "a~b")), "schema.def.name"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, b, "#x")), "schema.def.name"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, b, "é")), "schema.def.name"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, b, "a\"")), "schema.def.name"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, b, "Item.v1_x-y")), "schema.def.duplicate"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, a, "other")), "schema.def.twice"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, 2, "other")), "schema.node"));
+        test.assert(bytes.equal(schema.rule(schema.def_take(sr, 0 - 1, "other")), "schema.node"));
+    }
+    schema.drop(heap, s);
+    return 0;
+}
+
+// For a document that holds the names itself (OpenAPI's `components/schemas`): references under
+// the prefix it is given, no `$defs`, and the root written out even when it is named.
+fn test_json_schema_under_a_prefix[&h](heap: &!h Heap) -> [heap] int {
+    let (s, note) = shared(heap);
+    borrow s as &sr in {
+        let d = schema.json_schema_under(heap, sr, note, "#/components/schemas/");
+        borrow d as &dr in {
+            test.assert(bytes.equal(buffer.bytes(dr), "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#/components/schemas/item\"},\"b\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/item\"},\"maxItems\":2}},\"required\":[\"a\"],\"additionalProperties\":false}"));
+        }
+        buffer.drop(heap, d);
+        let e = schema.json_schema_under(heap, sr, schema.def_node(sr, 0), "#/components/schemas/");
+        borrow e as &er in {
+            test.assert(bytes.equal(buffer.bytes(er), "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}},\"required\":[\"n\"],\"additionalProperties\":false}"));
+        }
+        buffer.drop(heap, e);
+    }
+    schema.drop(heap, s);
+    return 0;
+}

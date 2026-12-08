@@ -31,7 +31,8 @@ module schema;
 // Refusals
 // ---------------------------------------------------------------------
 
-// The rule tag of a refusal code: what `pattern_take` (and, in §16, `def_take`) answer.
+// The rule tag of a refusal code: what `pattern_take` (1 to 8), `def_take` and `cycle_take` (1, 9 to
+// 12, `src/document.cho`) answer; "" for 0.
 pub fn rule(code: int) -> [] &static [byte] {
     if code == 1 {
         return "schema.node";
@@ -56,6 +57,18 @@ pub fn rule(code: int) -> [] &static [byte] {
     }
     if code == 8 {
         return "schema.pattern.size";
+    }
+    if code == 9 {
+        return "schema.def.name";
+    }
+    if code == 10 {
+        return "schema.def.duplicate";
+    }
+    if code == 11 {
+        return "schema.def.twice";
+    }
+    if code == 12 {
+        return "schema.def.cycle";
     }
     return "";
 }
@@ -1282,7 +1295,7 @@ pub fn add_pattern[&h, &p](heap: &!h Heap, s: Schema, node: int, pattern: &p [by
     if take != 0 {
         trap();
     }
-    let Schema { nodes, fields, members, text, pats } = sc;
+    let Schema { nodes, fields, members, text, pats, defs } = sc;
     var t = text;
     var at = 0;
     borrow t as &tr in {
@@ -1302,7 +1315,7 @@ pub fn add_pattern[&h, &p](heap: &!h Heap, s: Schema, node: int, pattern: &p [by
     borrow mut n as &!w in {
         vec.set(w, node * node_width() + 7, place + 1);
     }
-    return Schema { nodes: n, fields: fields, members: members, text: t, pats: p2 };
+    return Schema { nodes: n, fields: fields, members: members, text: t, pats: p2, defs: defs };
 }
 
 // ---------------------------------------------------------------------
